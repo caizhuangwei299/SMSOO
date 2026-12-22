@@ -856,8 +856,15 @@ async function handleAdminOrders(request, env, url, pathname) {
     const body = await request.json().catch(() => ({}));
     if (body.status === 'active' || body.status === 'disabled') order.status = body.status;
     if (body.totalUses !== undefined) {
-      const n = parseInt(body.totalUses, 10);
-      if (Number.isFinite(n) && n >= (order.usedUses || 0) && n <= 100) order.totalUses = n;
+      const n = Number(body.totalUses);
+      const used = order.usedUses || 0;
+      if (!Number.isInteger(n) || n < 1 || n > 100) {
+        return json({ ok: false, msg: '可用次数必须是 1~100 的整数' }, 400);
+      }
+      if (n < used) {
+        return json({ ok: false, msg: '可用次数不能小于已使用次数（' + used + ' 次）' }, 400);
+      }
+      order.totalUses = n;
     }
     if (body.note !== undefined) order.note = String(body.note || '').trim().slice(0, 200);
     order.lastActionAt = Date.now();

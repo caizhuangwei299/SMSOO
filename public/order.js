@@ -167,8 +167,8 @@ function renderReceived(r) {
       </div>
     </div>
     ${canGetMore
-      ? `<div class="action-stack"><button id="againBtn" class="btn btn-primary btn-lg btn-block">再获取一个号码（剩余 ${order.remainingUses} 次）</button></div>`
-      : `<div class="status-banner ${order.remainingUses <= 0 ? 'warn' : 'gray'}" style="margin-top:14px">${order.remainingUses <= 0 ? '本订单可用次数已全部用完' : (order.expired ? '订单已过期' : '订单已停用')}</div>`}
+      ? `<div class="action-stack"><div style="text-align:center;font-size:12px;color:var(--muted)">本链接共可使用 ${order.totalUses} 次（已用 ${order.usedUses} 次）</div><button id="againBtn" class="btn btn-primary btn-lg btn-block">再获取一个新号码（剩余 ${order.remainingUses} 次）</button></div>`
+      : `<div class="status-banner ${order.remainingUses <= 0 ? 'warn' : 'gray'}" style="margin-top:14px">${order.remainingUses <= 0 ? '本链接共 ${order.totalUses} 次已用 ${order.usedUses} 次，可用次数已用完；如需继续取新号码请联系卖家增加次数' : (order.expired ? '订单已过期' : '订单已停用')}</div>`}
   `;
   $('copyPhoneBtn').addEventListener('click', () => copyText(r.phone, '号码已复制'));
   if (r.code) $('copyCodeBtn').addEventListener('click', () => copyText(r.code, '验证码已复制'));
@@ -185,7 +185,7 @@ function renderAcquire(last) {
   }
   if (!active || !hasLeft) {
     let title = '次数已用完';
-    let reason = '可用次数已用完，如需继续接码请联系卖家。';
+    let reason = '本链接已取满 ' + (order.totalUses || 0) + ' 个号码，可用次数已用完，请联系卖家增加次数。';
     if (order.status !== 'active') { title = '订单已停用'; reason = '订单已被停用，请联系卖家。'; }
     else if (order.expired) { title = '订单已过期'; reason = '订单已过期，请联系卖家重新获取链接。'; }
     html += `<div class="center-box" style="padding:26px 8px 10px">
@@ -199,10 +199,10 @@ function renderAcquire(last) {
   html += `<div class="center-box" style="padding:22px 6px 6px">
       <div class="big-icon">📱</div>
       <h3>点击下方按钮获取手机号</h3>
-      <p>获取号码后，请把它填到需要注册/登录的平台<br>本页面会每 5 秒自动查询并显示短信验证码</p>
+      <p>获取号码后，请把它填到需要注册/登录的平台<br>本页面会每 5 秒自动查询并显示短信验证码<br>同一个链接最多还可获取 ${order.remainingUses} 个新号码</p>
     </div>
     <div class="action-stack">
-      <button id="acquireBtn" class="btn btn-primary btn-lg btn-block">获取手机号（剩余 ${order.remainingUses} 次）</button>
+      <button id="acquireBtn" class="btn btn-primary btn-lg btn-block">获取新号码（剩余 ${order.remainingUses} 次）</button>
     </div>`;
   $('actionArea').innerHTML = html;
   $('acquireBtn').addEventListener('click', acquirePhone);

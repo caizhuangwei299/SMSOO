@@ -3,6 +3,8 @@
 const $ = (id) => document.getElementById(id);
 let token = sessionStorage.getItem('adminToken') || '';
 let cardType = 1;
+let useMode = 'multi';
+let multiUsePref = 3;
 const CARD_TYPE_NAMES = { 1: '首次激活', 2: '重启卡', 3: '续期卡' };
 function cardTypeName(t) {
   return CARD_TYPE_NAMES[Number(t)] || CARD_TYPE_NAMES[1];
@@ -238,6 +240,13 @@ async function searchApps(page) {
 
 async function createOrder() {
   if (!selectedApp) return toast('请先选择应用', 'error');
+  let totalUses = 1;
+  if (useMode === 'multi') {
+    totalUses = parseInt($('totalUses').value, 10);
+    if (!Number.isInteger(totalUses) || totalUses < 2 || totalUses > 100) {
+      return toast('「可多次使用」时，请把可用次数填成 2~100 的整数', 'error');
+    }
+  }
   const btn = $('createBtn');
   btn.disabled = true;
   btn.textContent = '生成中...';
@@ -249,7 +258,7 @@ async function createOrder() {
       country: selectedApp.country,
       price: selectedApp.price,
       type: cardType,
-      totalUses: Number($('totalUses').value) || 1,
+      totalUses,
       expiresInHours: Number($('expiresInHours').value),
       note: $('note').value.trim(),
     };
@@ -274,8 +283,8 @@ async function createOrder() {
 function orderStatusBadge(o) {
   if (o.status !== 'active') return '<span class="badge gray">已停用</span>';
   if (o.expired) return '<span class="badge orange">已过期</span>';
-  if (o.remainingUses <= 0) return '<span class="badge orange">次数用完</span>';
   if (o.waiting) return '<span class="badge blue">接码中</span>';
+  if (o.remainingUses <= 0) return '<span class="badge orange">次数用完</span>';
   return '<span class="badge green">可接码</span>';
 }
 
@@ -313,7 +322,7 @@ function renderOrders() {
     return `<div class="order-card" data-id="${escapeHtml(o.id)}">
       <div class="order-head">
         <div style="min-width:0">
-          <div class="order-title">${escapeHtml(o.appName)} <span class="mini-tag">app ${escapeHtml(o.appId)}</span> <span class="mini-tag">cate ${escapeHtml(o.cateId)}</span> ${orderStatusBadge(o)}</div>
+          <div class="order-title">${escapeHtml(o.appName)} <span class="mini-tag">app ${escapeHtml(o.appId)}</span> <span class="mini-tag">cate ${escapeHtml(o.cateId)}</span> ${orderStatusBadge(o)} <span class="badge ${o.totalUses > 1 ? 'blue' : 'gray'}">${o.totalUses > 1 ? '可多次使用 ' + o.totalUses + ' 次' : '仅可使用 1 次'}</span></div>
           <div class="order-sub">${escapeHtml(meta.join(' · '))}</div>
         </div>
       </div>
@@ -329,6 +338,7 @@ function renderOrders() {
       </div>
       ${records ? `<div class="order-records">${records}</div>` : ''}
       <div class="order-actions">
+        <button class="btn btn-ghost btn-sm" data-act="uses">修改次数</button>
         <button class="btn btn-ghost btn-sm" data-act="toggle">${o.status === 'active' ? '停用' : '启用'}</button>
         <button class="btn btn-danger btn-sm" data-act="delete">删除</button>
       </div>
@@ -344,6 +354,23 @@ function renderOrders() {
       toast(ok ? '链接已复制' : '复制失败，请手动复制', ok ? 'success' : 'error');
     });
     card.querySelector('[data-act="open"]').addEventListener('click', () => window.open(order.link, '_blank'));
+    card.querySelector('[data-act="uses"]').addEventListener('click', async () => {
+      const used = order.usedUses || 0;
+      const raw = prompt('设置该链接总共可使用几次（1~100，已用 ' + used + ' 次）：', String(order.totalUses));
+      if (raw === null) return;
+      const n = Number(String(raw).trim());
+      if (!Number.isInteger(n) || n < 1 || n > 100) return toast('请输入 1~100 的整数', 'error');
+      if (n < used) return toast('不能小于已使用次数（' + used + ' 次）', 'error');
+      try {
+        const data = await api('/api/admin/orders/' + encodeURIComponent(id), {
+          method: 'PATCH',
+          body: JSON.stringify({ totalUses: n }),
+        });
+        if (!data.ok) throw new Error(data.msg || '修改失败');
+        toast('已设置：本链接最多可用 ' + data.order.totalUses + ' 次（已用 ' + data.order.usedUses + '，剩余 ' + data.order.remainingUses + '）', 'success');
+        loadOrders();
+      } catch (e) { toast(e.message, 'error'); }
+    });
     card.querySelector('[data-act="toggle"]').addEventListener('click', async () => {
       try {
         const data = await api('/api/admin/orders/' + encodeURIComponent(id), {
@@ -500,6 +527,25 @@ async function showDiagnostics() {
   }
 }
 
+/* ---------------- 链接使用方式 ---------------- */
+
+function setUseMode(mode) {
+  useMode = mode === 'single' ? 'single' : 'multi';
+  document.querySelectorAll('#useModeChips .chip').forEach((c) => c.classList.toggle('on', c.dataset.mode === useMode));
+  const input = $('totalUses');
+  input.disabled = useMode === 'single';
+  if (useMode === 'single') {
+    const cur = parseInt(input.value, 10);
+    if (cur >= 2 && cur <= 100) multiUsePref = cur;
+    input.value = '1';
+  } else {
+    input.value = String(multiUsePref || 3);
+  }
+  $('useModeHint').textContent = useMode === 'single'
+    ? '链接只能使用 1 次：买家取号并收到短信后，本链接剩余次数为 0；需要新号码请新建订单链接。'
+    : '买家可以反复打开同一个链接，每次点击「再获取一个新号码」都会获取一个全新号码（每次从 SMS Duo 余额扣 1 个号码的费用）；用满设定次数后链接不能再取号。建单后也可以点订单卡片上的「修改次数」随时调整。';
+}
+
 /* ---------------- 初始化 ---------------- */
 
 function init() {
@@ -518,6 +564,16 @@ function init() {
     $('apiKeyInput').type = apiKeyVisible ? 'text' : 'password';
     $('apiKeyToggleBtn').textContent = apiKeyVisible ? '隐藏' : '显示';
   });
+
+  $('totalUses').addEventListener('input', () => {
+    if (useMode !== 'multi') return;
+    const n = parseInt($('totalUses').value, 10);
+    if (Number.isInteger(n) && n >= 2 && n <= 100) multiUsePref = n;
+  });
+  document.querySelectorAll('#useModeChips .chip').forEach((chip) => {
+    chip.addEventListener('click', () => setUseMode(chip.dataset.mode));
+  });
+  setUseMode('multi');
 
   document.querySelectorAll('#cardTypeChips .chip').forEach((chip) => {
     chip.addEventListener('click', () => {

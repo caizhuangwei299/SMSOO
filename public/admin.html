@@ -60,7 +60,7 @@
           <div class="card">
             <div class="card-title">
               <h2><span class="dot"></span>创建订单链接</h2>
-              <span class="sub">买家打开链接即可购买号码接码</span>
+              <span class="sub">买家打开链接即可购买号码接码，可多次使用</span>
             </div>
 
             <div class="field">
@@ -96,12 +96,21 @@
 
             <div class="divider"></div>
 
-            <div class="row-2">
-              <div class="field">
-                <label>可用次数</label>
-                <input id="totalUses" class="input" type="number" min="1" max="100" value="1">
-                <span class="hint">买家最多可购买几个号码（每次取号都会从余额扣费）</span>
+            <div class="field" style="margin-top:12px">
+              <label>链接使用方式（同一个链接买家可以使用几次）</label>
+              <div id="useModeChips" class="card-type-chips">
+                <button type="button" class="chip" data-mode="single">仅使用 1 次</button>
+                <button type="button" class="chip on" data-mode="multi">可多次使用</button>
               </div>
+              <div style="display:flex;align-items:center;gap:8px;margin-top:10px">
+                <span style="font-size:13px;color:var(--muted);white-space:nowrap">本链接最多可使用</span>
+                <input id="totalUses" class="input" type="number" min="1" max="100" value="3" style="width:96px">
+                <span style="font-size:13px;color:var(--muted)">次</span>
+              </div>
+              <span class="hint" id="useModeHint">买家可以反复打开同一个链接，每次点击「再获取一个新号码」都会获取一个全新号码（每次从 SMS Duo 余额扣 1 个号码的费用）；用满设定次数后链接不能再取号。建单后也可以在右侧订单卡片点「修改次数」随时调整。</span>
+            </div>
+
+            <div class="row-2" style="margin-top:12px">
               <div class="field">
                 <label>链接有效期</label>
                 <select id="expiresInHours" class="select">
@@ -114,11 +123,10 @@
                   <option value="0">永久有效</option>
                 </select>
               </div>
-            </div>
-
-            <div class="field" style="margin-top:12px">
-              <label>给买家的备注（可选）</label>
-              <input id="note" class="input" maxlength="200" placeholder="例如：Telegram 注册用，收到验证码后直接复制">
+              <div class="field">
+                <label>给买家的备注（可选）</label>
+                <input id="note" class="input" maxlength="200" placeholder="例如：Telegram 注册用，收到验证码后直接复制">
+              </div>
             </div>
 
             <button id="createBtn" class="btn btn-primary btn-lg btn-block" style="margin-top:18px" disabled>生成订单链接</button>
