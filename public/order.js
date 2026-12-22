@@ -115,6 +115,7 @@ function renderHeader() {
   else if (order.expired) badges.push('<span class="badge orange">订单已过期</span>');
   else badges.push('<span class="badge green">订单有效</span>');
   badges.push(`<span class="badge blue">剩余次数 ${order.remainingUses} / ${order.totalUses}</span>`);
+  if (order.typeLabel) badges.push(`<span class="badge gray">${escapeHtml(order.typeLabel)}</span>`);
   if (order.expiresAt && !order.expired) {
     const left = Math.max(0, order.expiresAt - Date.now());
     const h = Math.floor(left / 3600000);

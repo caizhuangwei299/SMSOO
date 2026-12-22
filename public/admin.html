@@ -64,6 +64,16 @@
             </div>
 
             <div class="field">
+              <label>卡片类型（对应 SMS Duo 接口的 type 参数）</label>
+              <div id="cardTypeChips" class="card-type-chips">
+                <button type="button" class="chip on" data-ct="1">首次激活</button>
+                <button type="button" class="chip" data-ct="2">重启卡</button>
+                <button type="button" class="chip" data-ct="3">续期卡</button>
+              </div>
+              <span class="hint">搜索目录和买家取号都会使用这里选中的类型（1 首次激活 / 2 重启卡 / 3 续期卡）；切换后会自动按新类型重新搜索目录，需要重新选择应用。</span>
+            </div>
+
+            <div class="field" style="margin-top:12px">
               <label>第一步：选择应用（来自 SMS Duo 应用目录）</label>
               <div class="search-row">
                 <input id="projectSearch" class="input" placeholder="输入应用名称搜索，如：Telegram / WhatsApp / Google" autocomplete="off">

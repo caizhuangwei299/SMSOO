@@ -2,6 +2,11 @@
 
 const $ = (id) => document.getElementById(id);
 let token = sessionStorage.getItem('adminToken') || '';
+let cardType = 1;
+const CARD_TYPE_NAMES = { 1: '首次激活', 2: '重启卡', 3: '续期卡' };
+function cardTypeName(t) {
+  return CARD_TYPE_NAMES[Number(t)] || CARD_TYPE_NAMES[1];
+}
 let appsState = { search: '', page: 1, pageSize: 30, count: 0, list: [], loading: false };
 let selectedApp = null;
 let ordersCache = [];
@@ -162,7 +167,7 @@ function renderApps() {
       return `<div class="project-item${sel}" data-idx="${idx}">
         <div style="min-width:0">
           <div class="pname">${escapeHtml(p.name || '-')}</div>
-          <div class="pmeta"><span>app_id ${escapeHtml(String(p.appId))}</span><span>cate_id ${escapeHtml(String(p.cateId))}</span>${p.country ? `<span>${escapeHtml(p.country)}</span>` : ''}${stockText ? `<span>${escapeHtml(stockText)}</span>` : ''}</div>
+          <div class="pmeta"><span>app_id ${escapeHtml(String(p.appId))}</span><span>cate_id ${escapeHtml(String(p.cateId))}</span>${p.country ? `<span>${escapeHtml(p.country)}</span>` : ''}${stockText ? `<span>${escapeHtml(stockText)}</span>` : ''}<span>${escapeHtml(cardTypeName(cardType))}</span></div>
         </div>
         <div class="price">${fmtMoney(p.price)}</div>
       </div>`;
@@ -198,7 +203,7 @@ function renderSelected() {
   const parts = [`app_id ${selectedApp.appId}`, `cate_id ${selectedApp.cateId}`];
   if (selectedApp.country) parts.push(selectedApp.country);
   parts.push('单价 ' + fmtMoney(selectedApp.price));
-  if (selectedApp.type !== null && selectedApp.type !== undefined) parts.push('type ' + selectedApp.type);
+  parts.push('卡片类型 ' + cardTypeName(cardType) + '（type=' + cardType + '）');
   $('selMeta').textContent = parts.join(' · ');
   $('createBtn').disabled = false;
 }
@@ -213,7 +218,7 @@ async function searchApps(page) {
   btn.disabled = true;
   btn.textContent = '搜索中';
   try {
-    const qs = new URLSearchParams({ search, page: appsState.page, pageSize: appsState.pageSize });
+    const qs = new URLSearchParams({ search, page: appsState.page, pageSize: appsState.pageSize, type: String(cardType) });
     const data = await api('/api/admin/apps?' + qs.toString());
     if (!data.ok) throw new Error(data.msg || '搜索失败');
     appsState.list = data.list || [];
@@ -243,7 +248,7 @@ async function createOrder() {
       appName: selectedApp.name,
       country: selectedApp.country,
       price: selectedApp.price,
-      type: selectedApp.type,
+      type: cardType,
       totalUses: Number($('totalUses').value) || 1,
       expiresInHours: Number($('expiresInHours').value),
       note: $('note').value.trim(),
@@ -303,6 +308,7 @@ function renderOrders() {
     const meta = ['创建于 ' + fmtTime(o.createdAt)];
     if (o.country) meta.push('国家 ' + o.country);
     if (o.price !== null && o.price !== undefined) meta.push('单价 ' + fmtMoney(o.price));
+    meta.push('卡片 ' + cardTypeName(o.type));
     if (o.note) meta.push('备注：' + o.note);
     return `<div class="order-card" data-id="${escapeHtml(o.id)}">
       <div class="order-head">
@@ -511,6 +517,22 @@ function init() {
     apiKeyVisible = !apiKeyVisible;
     $('apiKeyInput').type = apiKeyVisible ? 'text' : 'password';
     $('apiKeyToggleBtn').textContent = apiKeyVisible ? '隐藏' : '显示';
+  });
+
+  document.querySelectorAll('#cardTypeChips .chip').forEach((chip) => {
+    chip.addEventListener('click', () => {
+      const ct = Number(chip.dataset.ct) || 1;
+      if (ct === cardType) return;
+      cardType = ct;
+      document.querySelectorAll('#cardTypeChips .chip').forEach((x) => x.classList.toggle('on', x === chip));
+      selectedApp = null;
+      renderSelected();
+      appsState.list = [];
+      appsState.count = 0;
+      $('projectResults').style.display = 'none';
+      $('projectPager').style.display = 'none';
+      searchApps(1);
+    });
   });
 
   $('projectSearchBtn').addEventListener('click', () => searchApps(1));

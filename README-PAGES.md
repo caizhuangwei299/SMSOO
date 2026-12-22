@@ -31,12 +31,13 @@ Base URL：`https://www.smsduo.com`，认证：请求头 `X-Api-Key: <API_KEY>`�
 |---|---|---|
 | GET | `/api/reseller/me` | 账户信息（名称、邮箱、余额） |
 | GET | `/api/reseller/balance` | 钱包余额 |
-| GET | `/api/reseller/apps?search=&cate_id=&type=` | 应用目录（app_id、cate_id、名称、国家、价格、库存） |
-| POST | `/api/reseller/buy` | 购买号码，Body：`app_id, app_name, cate_id, num, type` |
+| GET | `/api/reseller/apps?search=&cate_id=&type=` | 应用目录（app_id、cate_id、名称、国家、价格、库存）；`type` 为卡片类型筛选 |
+| POST | `/api/reseller/buy` | 购买号码，Body：`app_id, app_name, cate_id, num, type`；可选 `expiry`、`prefix`、`server_id`（`type` 为卡片类型） |
 | GET | `/api/reseller/orders?limit=` | 最近订单（号码 + item_id 列表） |
 | GET | `/api/reseller/sms/:item_id` | 读取该号码条目收到的短信（含 OTP 提取） |
 
 - 本网页流程：目录选应用 → 建单 → 买家点「获取手机号」调用 `buy`（扣一次余额）→ 每 5 秒调用 `sms/:item_id` 直到出现短信 → 显示验证码。
+- **卡片类型（首次激活 / 重启卡 / 续期卡）**：官方接口用 `type` 参数区分（来自 SMS Duo 官网前端代码：`1` 首次激活、`2` 重启卡、`3` 续期卡）。管理台创建订单时先选卡片类型，搜索目录会带 `type` 过滤（对应 `/api/reseller/apps?type=`），买家取号时 `POST /api/reseller/buy` 请求体也会带同样的 `type`。之前旧订单默认 `type=1`（首次激活），需要重启卡/续期卡请新建订单。
 - SMS Duo API **只收不发**，没有释放/拉黑接口；号码不需要释放，买家想换号就再点「再获取一个号码」（消耗一次可用次数并再次扣费）。
 - 官方建议短信轮询间隔 ≥ 5 秒；本项目买家页默认每 5 秒轮询一次，收到后即停止。
 - 错误码：400 参数错误/余额不足/上游失败，401 密钥无效，403 停用/无权限，404 条目不存在，429 频繁，500 服务器错误。
@@ -97,7 +98,7 @@ Settings → Builds & deployments：
 
 1. `/` 自动跳 `/admin`，输入 `ADMIN_PASSWORD` 登录；顶部「API 密钥设置」面板显示密钥状态，右上角「余额」显示 SMS Duo 钱包余额；
 2. 如果密钥还没配置：在「API 密钥设置」面板粘贴 SMS Duo 密钥 → 点「保存密钥」→ 自动测试连接并显示余额（状态变为「已配置（已保存）」）；之后搜索应用（如 Telegram）能出结果；
-3. 选应用 → 生成订单链接（`https://<域名>/o/xxxxxxxx`）；
+3. 选择卡片类型（首次激活 / 重启卡 / 续期卡）→ 选应用 → 生成订单链接（`https://<域名>/o/xxxxxxxx`）；订单卡片和买家页会显示卡片类型；
 4. 手机打开链接 → 点「获取手机号」→ 显示号码并每 5 秒自动查询 → 收到后显示验证码，可复制、可「再获取一个号码」；
 5. 浏览器访问 `/api/health`，返回 `{"ok":true,...,"storage":"d1","apiKeyConfigured":true}` 说明 Functions 与存储正常；
 6. 点右上角「API 诊断」可以查看 me / balance / apps / orders 的原始返回（不显示 Key 全文），用于核对字段。
@@ -129,6 +130,7 @@ SMS Duo 文档只给出了接口清单和参数，没有公布成功响应的 JS
 | 提示 429 或“请求过于频繁” | 触发上游限流，稍等再试；页面轮询已按官方建议设为 5 秒 |
 | 买家链接是 localhost | 用 `*.pages.dev` 域名打开后台再复制，或配置 `PUBLIC_BASE_URL` |
 | 取号页面提示“上游购买已返回，但无法识别号码或条目 ID” | 已扣余额但 buy 返回字段没解析出来，且 orders 回查也没找到；本版本已加递归解析和回查重试。若仍出现，点「API 诊断」把 `lastBuy`、`orders.raw` 发给开发者按真实结构微调；同时去 SMS Duo 后台看该时间是否已生成号码 |
+| 取号只能首次激活，无法选重启卡/续期卡 | 旧版下单固定传 `type=1`；更新后管理台创建订单顶部可切换卡片类型（首次激活 / 重启卡 / 续期卡），搜索目录与取号都会带上对应 `type`（旧订单仍为首次激活，需新建订单） |
 | 取号成功但一直不显示验证码 | 号码可能收不到码，让买家点「再获取一个号码」换号（会再扣一次余额）；或检查诊断里 sms 接口返回 |
 
 ## 八、本地开发（可选）

@@ -62,6 +62,13 @@ function remainingUses(order) {
   return Math.max(0, (order.totalUses || 0) - (order.usedUses || 0));
 }
 
+// 卡片类型：对应 SMS Duo 接口的 type 参数（1 首次激活 / 2 重启卡 / 3 续期卡）
+const CARD_TYPE_LABELS = { 1: '首次激活', 2: '重启卡', 3: '续期卡' };
+function normalizeCardType(v) {
+  const n = Number(v);
+  return (n === 2 || n === 3) ? n : 1;
+}
+
 async function withOrderLock(orderId, fn) {
   if (orderLocks.has(orderId)) {
     const err = new Error('操作进行中，请稍后再试');
@@ -612,6 +619,8 @@ function publicOrder(order) {
     appName: order.appName,
     country: order.country || '',
     price: order.price === undefined ? null : order.price,
+    type: normalizeCardType(order.type),
+    typeLabel: CARD_TYPE_LABELS[normalizeCardType(order.type)],
     note: order.note || '',
     totalUses: order.totalUses,
     usedUses: order.usedUses || 0,
@@ -805,7 +814,8 @@ async function handleAdminOrders(request, env, url, pathname) {
     const appName = String(body.appName || '').trim();
     const country = String(body.country || '').trim().slice(0, 60);
     const price = toNumberOrNull(body.price);
-    const type = (body.type === undefined || body.type === null || body.type === '') ? 1 : body.type;
+    const rawType = body.type !== undefined ? body.type : body.cardType;
+    const type = normalizeCardType(rawType);
     if (appId === undefined || appId === null || appId === '' || cateId === undefined || cateId === null || cateId === '') {
       return json({ ok: false, msg: '请先选择应用（缺少 app_id / cate_id）' }, 400);
     }
@@ -911,7 +921,7 @@ async function handleOrderApi(request, env, url, pathname) {
         }
 
         const beforeKeys = await snapshotOrderKeys(env).catch(() => null);
-        const buyType = (order.type === undefined || order.type === null || order.type === '') ? 1 : order.type;
+        const buyType = normalizeCardType(order.type);
         const buyBody = { app_id: order.appId, app_name: order.appName, cate_id: order.cateId, num: 1, type: buyType };
         const r = await duo(env, 'POST', '/api/reseller/buy', { body: buyBody });
         if (!r.ok) throw Object.assign(new Error(r.msg || '购买号码失败'), { statusCode: 502 });

@@ -19,6 +19,27 @@
 
 * { box-sizing: border-box; }
 
+/* ---------- 卡片类型选择 ---------- */
+.card-type-chips { display: flex; gap: 8px; flex-wrap: wrap; }
+.card-type-chips .chip {
+  border: 1px solid var(--border);
+  background: #fff;
+  color: var(--text);
+  border-radius: 999px;
+  padding: 7px 16px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all .15s;
+}
+.card-type-chips .chip:hover { border-color: var(--primary); color: var(--primary); }
+.card-type-chips .chip.on {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: #fff;
+  box-shadow: 0 4px 10px rgba(64, 84, 255, 0.22);
+}
+
 html, body {
   margin: 0;
   padding: 0;
