@@ -9,6 +9,9 @@
 const CATALOG_CACHE_TTL = 60 * 1000;
 const catalogCache = new Map();
 const orderLocks = new Set();
+const NUMBER_TTL_SECONDS = 180;
+const NUMBER_TTL_MS = NUMBER_TTL_SECONDS * 1000;
+const NUMBER_TIMEOUT_MSG = '超过 180 秒未收到短信，号码已自动停用';
 
 /* ------------------------------ 基础工具 ------------------------------ */
 
@@ -60,6 +63,28 @@ function isExpired(order) {
 
 function remainingUses(order) {
   return Math.max(0, (order.totalUses || 0) - (order.usedUses || 0));
+}
+
+// 每个号码从获取成功起只有 180 秒有效期；到期未收到短信则自动停用（仅本系统停用并停止轮询，上游无释放接口）
+function recordDeadlineAt(record) {
+  const t = Number(record && record.acquiredAt) || 0;
+  return t > 0 ? t + NUMBER_TTL_MS : 0;
+}
+
+function expireTimedOutRecords(order, now = Date.now()) {
+  let changed = false;
+  for (const r of (order && order.records) || []) {
+    if (r.status !== 'waiting') continue;
+    const deadline = recordDeadlineAt(r);
+    if (deadline && now >= deadline) {
+      r.status = 'expired';
+      r.expiredAt = now;
+      r.errorMsg = r.errorMsg || NUMBER_TIMEOUT_MSG;
+      changed = true;
+    }
+  }
+  if (changed) order.lastActionAt = now;
+  return changed;
 }
 
 // 卡片类型：对应 SMS Duo 接口的 type 参数（1 首次激活 / 2 重启卡 / 3 续期卡）
@@ -603,6 +628,8 @@ function publicRecord(r) {
     content: r.content || '',
     receiveTime: r.receiveTime || '',
     acquiredAt: r.acquiredAt || null,
+    deadlineAt: recordDeadlineAt(r) || null,
+    expiredAt: r.expiredAt || null,
     price: r.price === undefined ? null : r.price,
     country: r.country || '',
     errorMsg: r.errorMsg || '',
@@ -629,6 +656,8 @@ function publicOrder(order) {
     expired,
     expiresAt: order.expiresAt || null,
     createdAt: order.createdAt,
+    numberTtlSeconds: NUMBER_TTL_SECONDS,
+    serverNow: Date.now(),
     waiting: waiting ? publicRecord(waiting) : null,
     records: (order.records || []).map(publicRecord),
   };
@@ -803,6 +832,11 @@ async function handleAdminApiKey(request, env) {
 async function handleAdminOrders(request, env, url, pathname) {
   if (request.method === 'GET' && pathname === '/api/admin/orders') {
     const all = await listOrders(env);
+    for (const o of all) {
+      if (expireTimedOutRecords(o)) {
+        try { await putOrder(env, o); } catch (e) { /* 过期标记写入失败不影响返回 */ }
+      }
+    }
     const list = all.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0)).map((o) => adminOrder(o, request, env));
     return json({ ok: true, list });
   }
@@ -849,11 +883,13 @@ async function handleAdminOrders(request, env, url, pathname) {
   if (!order) return json({ ok: false, msg: '订单不存在' }, 404);
 
   if (request.method === 'GET') {
+    if (expireTimedOutRecords(order)) await putOrder(env, order);
     return json({ ok: true, order: adminOrder(order, request, env) });
   }
 
   if (request.method === 'PATCH') {
     const body = await request.json().catch(() => ({}));
+    expireTimedOutRecords(order);
     if (body.status === 'active' || body.status === 'disabled') order.status = body.status;
     if (body.totalUses !== undefined) {
       const n = Number(body.totalUses);
@@ -899,6 +935,7 @@ async function handleOrderApi(request, env, url, pathname) {
   if (m && request.method === 'GET') {
     const order = await getOrder(env, m[1]);
     if (!order) return json({ ok: false, msg: '订单不存在或链接已失效' }, 404);
+    if (expireTimedOutRecords(order)) await putOrder(env, order);
     return json({ ok: true, order: publicOrder(order) });
   }
 
@@ -917,6 +954,7 @@ async function handleOrderApi(request, env, url, pathname) {
         if (!order || order.status !== 'active' || isExpired(order)) {
           throw Object.assign(new Error('订单已失效'), { statusCode: 400 });
         }
+        if (expireTimedOutRecords(order)) await putOrder(env, order);
         if ((order.records || []).some((r) => r.status === 'waiting')) {
           const err = new Error('当前已有正在接收验证码的号码');
           err.statusCode = 409;
@@ -1019,6 +1057,17 @@ async function handleOrderApi(request, env, url, pathname) {
     const records = order.records || [];
     let record = records.find((r) => r.phone === phone && r.status === 'waiting') || records.find((r) => r.phone === phone) || null;
     if (!record) return json({ ok: false, msg: '号码不属于该订单' }, 404);
+    if (record.status === 'waiting') {
+      const deadline = recordDeadlineAt(record);
+      if (deadline && Date.now() >= deadline) {
+        record.status = 'expired';
+        record.expiredAt = Date.now();
+        record.errorMsg = record.errorMsg || NUMBER_TIMEOUT_MSG;
+        order.lastActionAt = Date.now();
+        await putOrder(env, order);
+        return json({ ok: true, found: false, timedOut: true, record: publicRecord(record), order: publicOrder(order) });
+      }
+    }
     if (record.status === 'received') {
       return json({ ok: true, found: true, record: publicRecord(record), order: publicOrder(order) });
     }

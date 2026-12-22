@@ -10,6 +10,8 @@ let pollBusy = false;
 let tickTimer = null;
 let syncTimer = null;
 let lastViewKey = '';
+let clockSkew = 0;
+let timeoutHandledKey = '';
 
 function escapeHtml(s) {
   return String(s === null || s === undefined ? '' : s)
@@ -89,8 +91,25 @@ function fmtTime(ts) {
 function recordStatusLabel(r) {
   if (r.status === 'waiting') return '等待短信';
   if (r.status === 'received') return '已收到验证码';
+  if (r.status === 'expired') return '已超时停用';
   if (r.status === 'failed') return '取号异常';
   return r.status || '-';
+}
+
+function numberTtlSeconds() {
+  return Number(order && order.numberTtlSeconds) || 180;
+}
+
+function waitingDeadline(w) {
+  if (w && typeof w.deadlineAt === 'number' && w.deadlineAt > 0) return w.deadlineAt - clockSkew;
+  return ((w && w.acquiredAt) || Date.now()) + numberTtlSeconds() * 1000 - clockSkew;
+}
+
+function fmtCountdown(ms) {
+  const total = Math.max(0, Math.ceil(ms / 1000));
+  const m = Math.floor(total / 60);
+  const sec = total % 60;
+  return String(m).padStart(2, '0') + ':' + String(sec).padStart(2, '0');
 }
 
 /* ---------------- 渲染 ---------------- */
@@ -135,6 +154,14 @@ function renderWaiting(w) {
       <div class="number-label">你的手机号</div>
       <div class="phone-number" id="phoneText">${escapeHtml(phone)}</div>
       ${sub.length ? `<div class="phone-sub">${escapeHtml(sub.join(' · '))}</div>` : ''}
+    </div>
+    <div class="countdown-box">
+      <div class="countdown-head">
+        <span class="countdown-label">号码有效期倒计时</span>
+        <span class="countdown-value" id="countdownText">03:00</span>
+      </div>
+      <div class="countdown-track"><div class="countdown-bar" id="countdownBar"></div></div>
+      <div class="countdown-tip">倒计时结束号码自动停用，需手动获取新号码</div>
     </div>
     <div class="waiting-line"><span class="spinner"></span><span>正在等待短信验证码<span class="dots"></span></span></div>
     <div style="text-align:center;margin-top:8px;font-size:12px;color:var(--muted)">
@@ -196,10 +223,23 @@ function renderAcquire(last) {
     $('actionArea').innerHTML = html;
     return;
   }
+  if (last && last.status === 'expired') {
+    html += `<div class="center-box" style="padding:22px 6px 6px">
+      <div class="big-icon">⏱️</div>
+      <h3>号码已超时停用</h3>
+      <p>该号码在 ${numberTtlSeconds()} 秒内未收到短信，已自动停用<br>如需继续接码，请点击下方按钮手动获取一个新号码<br>（会消耗 1 次可用次数）</p>
+    </div>
+    <div class="action-stack">
+      <button id="acquireBtn" class="btn btn-primary btn-lg btn-block">手动获取新号码（剩余 ${order.remainingUses} 次）</button>
+    </div>`;
+    $('actionArea').innerHTML = html;
+    $('acquireBtn').addEventListener('click', acquirePhone);
+    return;
+  }
   html += `<div class="center-box" style="padding:22px 6px 6px">
       <div class="big-icon">📱</div>
       <h3>点击下方按钮获取手机号</h3>
-      <p>获取号码后，请把它填到需要注册/登录的平台<br>本页面会每 5 秒自动查询并显示短信验证码<br>同一个链接最多还可获取 ${order.remainingUses} 个新号码</p>
+      <p>获取号码后，请把它填到需要注册/登录的平台<br>每个号码有效期 ${numberTtlSeconds()} 秒，倒计时结束会自动停用<br>本页面会每 5 秒自动查询并显示短信验证码<br>同一个链接最多还可获取 ${order.remainingUses} 个新号码</p>
     </div>
     <div class="action-stack">
       <button id="acquireBtn" class="btn btn-primary btn-lg btn-block">获取新号码（剩余 ${order.remainingUses} 次）</button>
@@ -217,10 +257,10 @@ function renderHistory() {
   $('historyCard').style.display = 'block';
   $('historyCount').textContent = '共 ' + records.length + ' 条';
   $('historyList').innerHTML = records.map((r) => {
-    const badgeCls = r.status === 'received' ? 'green' : r.status === 'waiting' ? 'blue' : r.status === 'failed' ? 'orange' : 'gray';
+    const badgeCls = r.status === 'received' ? 'green' : r.status === 'waiting' ? 'blue' : (r.status === 'failed' || r.status === 'expired') ? 'orange' : 'gray';
     const sub = [fmtTime(r.acquiredAt)];
     if (r.status === 'received' && r.content) sub.push(r.content);
-    if (r.status === 'failed' && r.errorMsg) sub.push(r.errorMsg);
+    if ((r.status === 'failed' || r.status === 'expired') && r.errorMsg) sub.push(r.errorMsg);
     const right = r.code ? `<div class="history-code">${escapeHtml(r.code)}</div>` : `<span class="badge ${badgeCls}">${escapeHtml(recordStatusLabel(r))}</span>`;
     return `<div class="history-item">
       <div style="min-width:0">
@@ -235,9 +275,46 @@ function renderHistory() {
 function updateWaitingTick() {
   if (!order || !order.waiting) return;
   const w = order.waiting;
-  const elapsed = Math.max(0, Math.floor((Date.now() - (w.acquiredAt || Date.now())) / 1000));
+  const now = Date.now();
+  const ttlMs = numberTtlSeconds() * 1000;
+  const deadline = waitingDeadline(w);
+  const leftMs = deadline - now;
+  const elapsed = Math.max(0, Math.floor((now - (w.acquiredAt || now)) / 1000));
   const e = $('elapsedText');
   if (e) e.textContent = String(elapsed);
+  const cd = $('countdownText');
+  if (cd) cd.textContent = fmtCountdown(leftMs);
+  const bar = $('countdownBar');
+  if (bar) {
+    const pct = ttlMs > 0 ? Math.max(0, Math.min(1, leftMs / ttlMs)) : 0;
+    bar.style.width = (pct * 100).toFixed(2) + '%';
+    bar.style.background = leftMs <= 30000 ? 'var(--red)' : 'var(--primary)';
+  }
+  if (leftMs <= 0) setTimeout(handleNumberTimeout, 0);
+}
+
+function handleNumberTimeout() {
+  if (!order || !order.waiting) return;
+  const w = order.waiting;
+  const key = String(w.phone || '') + ':' + String(w.acquiredAt || '');
+  if (timeoutHandledKey === key) return;
+  timeoutHandledKey = key;
+  const msg = '超过 ' + numberTtlSeconds() + ' 秒未收到短信，号码已自动停用';
+  const records = order.records || [];
+  for (let i = records.length - 1; i >= 0; i--) {
+    const r = records[i];
+    if (r.status === 'waiting' && r.phone === w.phone) {
+      r.status = 'expired';
+      r.expiredAt = Date.now();
+      r.errorMsg = r.errorMsg || msg;
+      break;
+    }
+  }
+  order.waiting = null;
+  stopPolling();
+  lastViewKey = '';
+  render();
+  loadOrder(false);
 }
 
 function render() {
@@ -264,6 +341,7 @@ function render() {
 /* ---------------- 数据与操作 ---------------- */
 
 function applyOrder(o) {
+  if (o && typeof o.serverNow === 'number') clockSkew = o.serverNow - Date.now();
   order = o;
   render();
 }
@@ -298,7 +376,10 @@ async function acquirePhone() {
   if (again) { again.disabled = true; again.textContent = '正在购买号码...'; }
   try {
     const data = await api('/api/order/' + encodeURIComponent(ORDER_ID) + '/phone', { method: 'POST', body: '{}' });
-    if (data.order) order = data.order;
+    if (data.order) {
+      order = data.order;
+      if (typeof data.order.serverNow === 'number') clockSkew = data.order.serverNow - Date.now();
+    }
     if (!data.ok) {
       if (data.order) { lastViewKey = ''; render(); }
       throw new Error(data.msg || '获取号码失败');
@@ -334,7 +415,10 @@ async function pollCode() {
   try {
     const data = await api('/api/order/' + encodeURIComponent(ORDER_ID) + '/code?phone=' + encodeURIComponent(phone));
     if (!data.ok) return;
-    if (data.order) order = data.order;
+    if (data.order) {
+      order = data.order;
+      if (typeof data.order.serverNow === 'number') clockSkew = data.order.serverNow - Date.now();
+    }
     if (data.found && data.record && data.record.status === 'received') {
       lastViewKey = '';
       toast(data.record.code ? ('验证码已收到：' + data.record.code) : '短信已收到', 'success');
@@ -366,7 +450,7 @@ async function init() {
 
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden && order) {
-      if (order.waiting) pollCode(); else loadOrder(false);
+      if (order.waiting) { updateWaitingTick(); pollCode(); } else loadOrder(false);
     }
   });
 }
