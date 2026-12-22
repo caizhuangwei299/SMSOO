@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SMS Duo 接码订单管理台</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <!-- 登录 -->
+  <div id="loginView" class="login-wrap" style="display:none">
+    <div class="login-card">
+      <h1>SMS Duo 接码订单管理台</h1>
+      <p>请输入管理员密码后登录</p>
+      <div class="field">
+        <label>管理员密码</label>
+        <input id="loginPwd" class="input" type="password" placeholder="请输入密码" autocomplete="current-password">
+      </div>
+      <button id="loginBtn" class="btn btn-primary btn-block btn-lg" style="margin-top:18px">登 录</button>
+      <p style="margin:16px 0 0;font-size:12px;text-align:center">密码由 Cloudflare 环境变量 ADMIN_PASSWORD 设置</p>
+    </div>
+  </div>
+
+  <!-- 管理界面 -->
+  <div id="adminView" style="display:none">
+    <div class="topbar">
+      <div class="brand"><span class="brand-logo">S</span> SMS Duo 接码管理台</div>
+      <div style="display:flex;gap:8px;align-items:center">
+        <span id="balanceBadge" class="badge blue">余额 -</span>
+        <button id="diagBtn" class="btn btn-ghost btn-sm">API 诊断</button>
+        <button id="logoutBtn" class="btn btn-ghost btn-sm">退出登录</button>
+      </div>
+    </div>
+
+    <div class="container">
+      <div class="admin-layout">
+        <!-- 左侧：创建订单 -->
+        <div>
+          <div class="card">
+            <div class="card-title">
+              <h2><span class="dot"></span>创建订单链接</h2>
+              <span class="sub">买家打开链接即可购买号码接码</span>
+            </div>
+
+            <div class="field">
+              <label>第一步：选择应用（来自 SMS Duo 应用目录）</label>
+              <div class="search-row">
+                <input id="projectSearch" class="input" placeholder="输入应用名称搜索，如：Telegram / WhatsApp / Google" autocomplete="off">
+                <button id="projectSearchBtn" class="btn btn-primary">搜索</button>
+              </div>
+              <div id="projectResults" class="project-results" style="display:none"></div>
+              <div id="projectPager" class="pager" style="display:none">
+                <button id="prevPageBtn" class="btn btn-ghost btn-sm">上一页</button>
+                <span id="pagerInfo"></span>
+                <button id="nextPageBtn" class="btn btn-ghost btn-sm">下一页</button>
+              </div>
+              <div id="selectedBox" class="selected-box" style="display:none">
+                <div style="min-width:0">
+                  <div class="name" id="selName"></div>
+                  <div class="meta" id="selMeta"></div>
+                </div>
+                <span class="badge blue">已选择</span>
+              </div>
+            </div>
+
+            <div class="divider"></div>
+
+            <div class="row-2">
+              <div class="field">
+                <label>可用次数</label>
+                <input id="totalUses" class="input" type="number" min="1" max="100" value="1">
+                <span class="hint">买家最多可购买几个号码（每次取号都会从余额扣费）</span>
+              </div>
+              <div class="field">
+                <label>链接有效期</label>
+                <select id="expiresInHours" class="select">
+                  <option value="1">1 小时</option>
+                  <option value="6">6 小时</option>
+                  <option value="24" selected>24 小时</option>
+                  <option value="72">3 天</option>
+                  <option value="168">7 天</option>
+                  <option value="720">30 天</option>
+                  <option value="0">永久有效</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="field" style="margin-top:12px">
+              <label>给买家的备注（可选）</label>
+              <input id="note" class="input" maxlength="200" placeholder="例如：Telegram 注册用，收到验证码后直接复制">
+            </div>
+
+            <button id="createBtn" class="btn btn-primary btn-lg btn-block" style="margin-top:18px" disabled>生成订单链接</button>
+
+            <div id="resultBox" class="result-box" style="display:none">
+              <div class="label">订单链接已生成，复制后发给买家</div>
+              <div class="link-row">
+                <input id="resultLink" class="input" readonly>
+                <button id="copyResultBtn" class="btn btn-soft">复制</button>
+              </div>
+              <div class="result-actions">
+                <button id="openResultBtn" class="btn btn-ghost btn-sm">打开链接</button>
+                <button id="newOrderBtn" class="btn btn-ghost btn-sm">继续创建</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 右侧：订单列表 -->
+        <div>
+          <div class="card">
+            <div class="card-title">
+              <h2><span class="dot"></span>我已创建的订单</h2>
+              <div style="display:flex;gap:8px;align-items:center">
+                <span id="ordersCount" class="sub"></span>
+                <button id="refreshOrdersBtn" class="btn btn-ghost btn-sm">刷新</button>
+              </div>
+            </div>
+            <div id="orderList" class="order-list"></div>
+            <div id="orderEmpty" class="empty-tip" style="display:none">还没有订单，先在左侧选择一个应用生成链接吧</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- API 诊断 -->
+      <div class="card" id="diagCard" style="display:none;margin-top:16px">
+        <div class="card-title">
+          <h2><span class="dot"></span>API 诊断（原始返回）</h2>
+          <button id="diagCloseBtn" class="btn btn-ghost btn-sm">收起</button>
+        </div>
+        <p class="sub" style="margin:0 0 10px">用于核对 SMS Duo 各接口的真实返回结构；不会显示 API Key 全文。</p>
+        <pre id="diagPre" style="white-space:pre-wrap;word-break:break-all;max-height:460px;overflow:auto;font-size:12px;line-height:1.55;background:#0f172a;color:#e2e8f0;padding:14px;border-radius:10px;margin:0"></pre>
+      </div>
+    </div>
+  </div>
+
+  <div id="toastWrap" class="toast-wrap"></div>
+  <script src="/admin.js"></script>
+</body>
+</html>

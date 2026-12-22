@@ -1,0 +1,854 @@
+/**
+ * SMS Duo 接码订单服务 — Cloudflare Pages Functions 版本
+ * 路径：functions/api/[[path]].js，接管 /api/* 请求。
+ * 上游：https://www.smsduo.com，认证请求头 X-Api-Key。
+ * 存储：D1（优先）或 KV，绑定名不限，表 orders 自动创建。
+ * 环境变量：API_KEY、ADMIN_PASSWORD，可选 API_BASE、PUBLIC_BASE_URL。
+ */
+
+const CATALOG_CACHE_TTL = 60 * 1000;
+const catalogCache = new Map();
+const orderLocks = new Set();
+
+/* ------------------------------ 基础工具 ------------------------------ */
+
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+    },
+  });
+}
+
+function getConfig(env) {
+  return {
+    apiBase: String(env.API_BASE || 'https://www.smsduo.com').replace(/\/+$/, ''),
+    apiKey: String(env.API_KEY || '').trim(),
+    adminPassword: env.ADMIN_PASSWORD || 'admin123',
+    publicBaseUrl: String(env.PUBLIC_BASE_URL || '').replace(/\/+$/, ''),
+  };
+}
+
+function timingSafeEqualText(a, b) {
+  const ea = new TextEncoder().encode(String(a || ''));
+  const eb = new TextEncoder().encode(String(b || ''));
+  if (ea.length !== eb.length) return false;
+  let diff = 0;
+  for (let i = 0; i < ea.length; i++) diff |= ea[i] ^ eb[i];
+  return diff === 0;
+}
+
+function randomId() {
+  const bytes = new Uint8Array(9);
+  crypto.getRandomValues(bytes);
+  let bin = '';
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+function getBaseUrl(req, env) {
+  const cfg = getConfig(env);
+  if (cfg.publicBaseUrl) return cfg.publicBaseUrl;
+  return new URL(req.url).origin;
+}
+
+function isExpired(order) {
+  return !!(order.expiresAt && Date.now() > order.expiresAt);
+}
+
+function remainingUses(order) {
+  return Math.max(0, (order.totalUses || 0) - (order.usedUses || 0));
+}
+
+async function withOrderLock(orderId, fn) {
+  if (orderLocks.has(orderId)) {
+    const err = new Error('操作进行中，请稍后再试');
+    err.statusCode = 429;
+    throw err;
+  }
+  orderLocks.add(orderId);
+  try {
+    return await fn();
+  } finally {
+    orderLocks.delete(orderId);
+  }
+}
+
+/* ------------------------------ 存储层（D1 优先，兼容 KV） ------------------------------ */
+
+const isD1 = (b) => !!b && typeof b === 'object' && typeof b.fetch !== 'function'
+  && typeof b.prepare === 'function' && typeof b.batch === 'function' && typeof b.exec === 'function' && typeof b.dump === 'function';
+const isKV = (b) => !!b && typeof b === 'object' && typeof b.fetch !== 'function'
+  && typeof b.get === 'function' && typeof b.put === 'function' && typeof b.list === 'function' && typeof b.prepare !== 'function';
+const NO_STORE_MSG = '服务端未绑定存储：请在 Cloudflare Pages 的绑定里添加 D1 数据库（或 KV 命名空间），变量名建议填 ORDERS，然后重新部署';
+
+function resolveStore(env) {
+  if (!env) return null;
+  const prefer = ['ORDERS', 'DB', 'D1', 'DATABASE', 'orders', 'db', 'd1'];
+  for (const name of prefer) if (isD1(env[name])) return env[name];
+  for (const name of prefer) if (isKV(env[name])) return env[name];
+  const values = Object.entries(env).filter(([name]) => name !== 'ASSETS').map(([, b]) => b);
+  return values.find(isD1) || values.find(isKV) || null;
+}
+
+const D1_SCHEMA = 'CREATE TABLE IF NOT EXISTS orders (id TEXT PRIMARY KEY, data TEXT NOT NULL, created_at INTEGER NOT NULL)';
+let d1SchemaReady = false;
+
+async function ensureD1Schema(db) {
+  if (d1SchemaReady) return;
+  try {
+    await db.prepare(D1_SCHEMA).run();
+  } catch (e) {
+    console.error('[d1] 自动建表失败，尝试查询确认表是否存在:', e && e.message ? e.message : e);
+    await db.prepare('SELECT 1 FROM orders LIMIT 1').run();
+  }
+  d1SchemaReady = true;
+}
+
+const orderKey = (id) => `order:${id}`;
+
+async function getOrder(env, id) {
+  const store = resolveStore(env);
+  if (isD1(store)) {
+    await ensureD1Schema(store);
+    const row = await store.prepare('SELECT data FROM orders WHERE id = ?').bind(id).first();
+    if (!row) return null;
+    try { return JSON.parse(row.data); } catch (e) { return null; }
+  }
+  if (isKV(store)) {
+    const raw = await store.get(orderKey(id));
+    if (!raw) return null;
+    try { return JSON.parse(raw); } catch (e) { return null; }
+  }
+  throw new Error(NO_STORE_MSG);
+}
+
+async function putOrder(env, order) {
+  const store = resolveStore(env);
+  const text = JSON.stringify(order);
+  if (isD1(store)) {
+    await ensureD1Schema(store);
+    await store.prepare(
+      'INSERT INTO orders (id, data, created_at) VALUES (?, ?, ?) ' +
+      'ON CONFLICT(id) DO UPDATE SET data = excluded.data, created_at = excluded.created_at'
+    ).bind(order.id, text, order.createdAt || Date.now()).run();
+    return;
+  }
+  if (isKV(store)) {
+    await store.put(orderKey(order.id), text);
+    return;
+  }
+  throw new Error(NO_STORE_MSG);
+}
+
+async function deleteOrder(env, id) {
+  const store = resolveStore(env);
+  if (isD1(store)) {
+    await ensureD1Schema(store);
+    await store.prepare('DELETE FROM orders WHERE id = ?').bind(id).run();
+    return;
+  }
+  if (isKV(store)) {
+    await store.delete(orderKey(id));
+    return;
+  }
+  throw new Error(NO_STORE_MSG);
+}
+
+async function listOrders(env) {
+  const store = resolveStore(env);
+  if (isD1(store)) {
+    await ensureD1Schema(store);
+    const res = await store.prepare('SELECT data FROM orders ORDER BY created_at DESC').all();
+    const rows = (res && res.results) || [];
+    return rows
+      .map((r) => { try { return JSON.parse(r.data); } catch (e) { return null; } })
+      .filter(Boolean);
+  }
+  if (isKV(store)) {
+    const keys = [];
+    let cursor;
+    do {
+      const res = await store.list({ prefix: 'order:', cursor });
+      keys.push(...res.keys.map((k) => k.name));
+      cursor = res.list_complete ? undefined : res.cursor;
+    } while (cursor);
+    const orders = await Promise.all(keys.map((k) => getOrder(env, k.slice(6))));
+    return orders.filter(Boolean);
+  }
+  throw new Error(NO_STORE_MSG);
+}
+
+/* ------------------------------ 解析工具 ------------------------------ */
+
+function pick(obj, keys) {
+  if (!obj || typeof obj !== 'object') return undefined;
+  for (const k of keys) {
+    const v = obj[k];
+    if (v !== undefined && v !== null && v !== '') return v;
+  }
+  return undefined;
+}
+
+function toNumberOrNull(v) {
+  if (v === undefined || v === null || v === '') return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+function asList(data) {
+  if (Array.isArray(data)) return data;
+  if (!data || typeof data !== 'object') return [];
+  for (const k of ['list', 'items', 'rows', 'records', 'apps', 'orders', 'sms', 'messages', 'results']) {
+    if (Array.isArray(data[k])) return data[k];
+  }
+  return [];
+}
+
+// 从短信文本提取验证码：兼容 G-123456、验证码是 123456、code: 123456
+function extractOtp(text) {
+  const s = String(text || '');
+  if (!s) return '';
+  const g = s.match(/\b[A-Z]{1,3}-(\d{4,8})\b/);
+  if (g) return g[1];
+  const kw = /(?:验证码|校验码|动态码|安全码|确认码|激活码|登录码|code|otp|passcode|verification\s*code|pin)\D{0,16}(\d{4,8})/i.exec(s);
+  if (kw) return kw[1];
+  const all = s.match(/(?:^|\D)(\d{4,8})(?!\d)/g) || [];
+  const tokens = all.map((x) => (x.match(/\d+/) || [''])[0]).filter(Boolean);
+  return tokens.find((x) => x.length === 6) || tokens.find((x) => x.length >= 4) || '';
+}
+
+function normalizeCatalogItem(x) {
+  if (!x || typeof x !== 'object') return null;
+  const appId = pick(x, ['app_id', 'appId', 'appid', 'id']);
+  if (appId === undefined) return null;
+  const cateId = pick(x, ['cate_id', 'cateId', 'cateid', 'category_id', 'categoryId', 'cid', 'category']);
+  const name = pick(x, ['name', 'app_name', 'appName', 'title', 'service_name', 'serviceName', 'service']);
+  let country = pick(x, ['country', 'country_name', 'countryName', 'region', 'region_name', 'regionName', 'area', 'nation']);
+  if (country && typeof country === 'object') country = pick(country, ['name', 'cn_name', 'title', 'code']) || '';
+  const type = pick(x, ['type', 'types', 'num_type', 'numType']);
+  const price = toNumberOrNull(pick(x, ['price', 'cost', 'amount', 'sale_price', 'salePrice', 'fee']));
+  const stockRaw = pick(x, ['stock', 'count', 'quantity', 'available', 'inventory', 'remain', 'left']);
+  return {
+    appId,
+    cateId: cateId === undefined ? '' : cateId,
+    name: String(name === undefined ? ('App ' + String(appId)) : name),
+    country: String(country === undefined ? '' : country),
+    price,
+    stock: stockRaw === undefined ? null : toNumberOrNull(stockRaw),
+    type: type === undefined ? null : type,
+  };
+}
+
+function extractOrderEntry(x) {
+  if (!x || typeof x !== 'object') return null;
+  return {
+    itemId: pick(x, ['item_id', 'itemId', 'itemid', 'number_id', 'numberId', 'id']),
+    number: pick(x, ['number', 'phone', 'phone_number', 'phoneNumber', 'num', 'mobile', 'tel', 'phone_no']),
+    orderId: pick(x, ['order_id', 'orderId', 'oid']),
+    appId: pick(x, ['app_id', 'appId', 'appid']),
+    appName: pick(x, ['app_name', 'appName', 'name']),
+    createdAt: pick(x, ['created_at', 'createdAt', 'time', 'create_time']),
+  };
+}
+
+function extractPurchase(data) {
+  let d = Array.isArray(data) ? data[0] : data;
+  if (!d || typeof d !== 'object') return {};
+  const direct = pick(d, ['item_id', 'itemId', 'number', 'phone', 'phone_number', 'phoneNumber', 'id']);
+  if (direct === undefined) {
+    for (const k of ['item', 'order', 'record', 'result', 'number_info']) {
+      if (d[k] && typeof d[k] === 'object' && !Array.isArray(d[k])) { d = d[k]; break; }
+    }
+  }
+  const e = extractOrderEntry(d) || {};
+  return {
+    itemId: e.itemId,
+    number: e.number === undefined ? undefined : String(e.number),
+    orderId: e.orderId,
+    appId: e.appId,
+    appName: e.appName,
+    price: toNumberOrNull(pick(d, ['price', 'cost', 'amount', 'fee'])),
+  };
+}
+
+function normalizeSmsList(data) {
+  return asList(data).map((m) => {
+    if (typeof m === 'string') return { content: m, code: extractOtp(m), time: '' };
+    if (!m || typeof m !== 'object') return null;
+    let contentRaw = pick(m, ['content', 'text', 'body', 'sms', 'message', 'sms_content', 'smsContent', 'content_text']);
+    if (contentRaw && typeof contentRaw === 'object') contentRaw = pick(contentRaw, ['content', 'text', 'body']) || '';
+    const content = String(contentRaw === undefined ? '' : contentRaw);
+    let codeRaw = pick(m, ['code', 'otp', 'verify_code', 'verifyCode', 'otp_code', 'otpCode', 'sms_code', 'smsCode', 'extracted_code']);
+    codeRaw = (typeof codeRaw === 'string' || typeof codeRaw === 'number') ? String(codeRaw).trim() : '';
+    let code = '';
+    if (/^[0-9A-Za-z-]{3,10}$/.test(codeRaw) && /\d/.test(codeRaw) && !['0', '1', '200'].includes(codeRaw)) code = codeRaw;
+    if (!code) code = extractOtp(content) || extractOtp(codeRaw);
+    const time = pick(m, ['time', 'created_at', 'createdAt', 'receive_time', 'receiveTime', 'send_time', 'sendTime', 'date', 'timestamp']);
+    return { content: content || codeRaw, code, time: time === undefined ? '' : String(time) };
+  }).filter((m) => m && (m.content || m.code));
+}
+
+function parseLooseTime(v) {
+  if (v === undefined || v === null || v === '') return NaN;
+  const s = String(v).trim();
+  if (/^\d{10}$/.test(s)) return Number(s) * 1000;
+  if (/^\d{13}$/.test(s)) return Number(s);
+  let t = Date.parse(s);
+  if (isNaN(t)) t = Date.parse(s.replace(/(\.\d{3})\d+/, '$1'));
+  if (isNaN(t)) t = Date.parse(s.replace(/-/g, '/'));
+  return t;
+}
+
+const digitsOnly = (s) => String(s || '').replace(/\D+/g, '');
+
+/* ------------------------------ 上游 API ------------------------------ */
+
+function isUpstreamOk(data, httpStatus) {
+  if (httpStatus < 200 || httpStatus >= 300) return false;
+  if (typeof data.ok === 'boolean') return data.ok;
+  if (typeof data.success === 'boolean') return data.success;
+  if (data.code !== undefined) return [0, 200, '0', '200', 'OK', 'ok', 'success'].includes(data.code);
+  return true;
+}
+
+async function duo(env, method, pathname, opts = {}) {
+  const cfg = getConfig(env);
+  if (!cfg.apiKey) return { ok: false, status: 500, msg: '服务端未配置 API_KEY（SMS Duo API 密钥）', data: null, raw: null };
+  const url = new URL(cfg.apiBase + pathname);
+  for (const [k, v] of Object.entries(opts.query || {})) {
+    if (v !== undefined && v !== null && v !== '') url.searchParams.set(k, v);
+  }
+  const headers = { 'X-Api-Key': cfg.apiKey, Accept: 'application/json' };
+  if (opts.body) headers['Content-Type'] = 'application/json';
+  let resp;
+  let text;
+  try {
+    resp = await fetch(url.toString(), {
+      method,
+      headers,
+      body: opts.body ? JSON.stringify(opts.body) : undefined,
+      signal: AbortSignal.timeout(20000),
+    });
+    text = await resp.text();
+  } catch (e) {
+    const msg = e && e.name === 'TimeoutError' ? '上游接口超时，请稍后重试' : ('上游接口请求失败: ' + (e && e.message ? e.message : e));
+    return { ok: false, status: 0, msg, data: null, raw: null };
+  }
+  let data = null;
+  try { data = JSON.parse(text); } catch (e) { data = null; }
+  if (!data || typeof data !== 'object') {
+    return { ok: false, status: resp.status, msg: '上游返回非 JSON 内容 (HTTP ' + resp.status + ')', data: null, raw: String(text || '').slice(0, 300) };
+  }
+  const ok = isUpstreamOk(data, resp.status);
+  const msg = String(pick(data, ['msg', 'message', 'error', 'errmsg', 'err']) || (ok ? '成功' : ('请求失败 (HTTP ' + resp.status + ')')));
+  const payload = data.data !== undefined ? data.data : (data.result !== undefined ? data.result : data);
+  return { ok, status: resp.status, msg, data: payload, raw: data };
+}
+
+function flattenOrderEntries(data) {
+  const out = [];
+  for (const entry of asList(data)) {
+    if (!entry || typeof entry !== 'object') continue;
+    const base = extractOrderEntry(entry) || {};
+    let nested = null;
+    for (const k of ['items', 'numbers', 'number_list', 'item_list', 'list']) {
+      if (Array.isArray(entry[k])) { nested = entry[k]; break; }
+    }
+    if (nested && nested.length) {
+      for (const sub of nested) {
+        const e = Object.assign({}, base, extractOrderEntry(sub) || {});
+        if (e.itemId !== undefined || e.number !== undefined) out.push(e);
+      }
+    } else {
+      out.push(base);
+    }
+  }
+  return out;
+}
+
+async function fetchRecentOrders(env) {
+  const r = await duo(env, 'GET', '/api/reseller/orders', { query: { limit: 20 } });
+  if (!r.ok) return [];
+  return flattenOrderEntries(r.data);
+}
+
+const entryKey = (e) => String(e && e.itemId !== undefined ? e.itemId : '') + '|' + digitsOnly(e && e.number);
+
+async function snapshotOrderKeys(env) {
+  const list = await fetchRecentOrders(env);
+  return new Set(list.map(entryKey));
+}
+
+async function findNewOrder(env, beforeKeys, hint) {
+  const after = await fetchRecentOrders(env);
+  const fresh = after.filter((e) => !beforeKeys.has(entryKey(e)));
+  const hintPhone = digitsOnly(hint && hint.number);
+  const hintItem = hint && hint.itemId !== undefined ? String(hint.itemId) : '';
+  let hit = null;
+  if (hintPhone) hit = fresh.find((e) => digitsOnly(e.number) === hintPhone && e.itemId !== undefined);
+  if (!hit && hintItem) hit = fresh.find((e) => String(e.itemId) === hintItem);
+  if (!hit) hit = fresh.find((e) => e.itemId !== undefined && e.number !== undefined);
+  return hit || null;
+}
+
+/* ------------------------------ 订单视图 ------------------------------ */
+
+function publicRecord(r) {
+  return {
+    phone: r.phone || '',
+    status: r.status,
+    code: r.code || '',
+    content: r.content || '',
+    receiveTime: r.receiveTime || '',
+    acquiredAt: r.acquiredAt || null,
+    price: r.price === undefined ? null : r.price,
+    country: r.country || '',
+    errorMsg: r.errorMsg || '',
+  };
+}
+
+function publicOrder(order) {
+  const expired = isExpired(order);
+  const waiting = (order.records || []).find((r) => r.status === 'waiting') || null;
+  return {
+    id: order.id,
+    appId: String(order.appId === undefined ? '' : order.appId),
+    cateId: String(order.cateId === undefined ? '' : order.cateId),
+    appName: order.appName,
+    country: order.country || '',
+    price: order.price === undefined ? null : order.price,
+    note: order.note || '',
+    totalUses: order.totalUses,
+    usedUses: order.usedUses || 0,
+    remainingUses: expired ? 0 : remainingUses(order),
+    status: order.status,
+    expired,
+    expiresAt: order.expiresAt || null,
+    createdAt: order.createdAt,
+    waiting: waiting ? publicRecord(waiting) : null,
+    records: (order.records || []).map(publicRecord),
+  };
+}
+
+function adminOrder(order, req, env) {
+  return {
+    ...publicOrder(order),
+    link: getBaseUrl(req, env) + '/o/' + order.id,
+    lastActionAt: order.lastActionAt || null,
+  };
+}
+
+function requireAdmin(request, env) {
+  const token = request.headers.get('x-admin-token');
+  return !!token && timingSafeEqualText(token, getConfig(env).adminPassword);
+}
+
+/* ------------------------------ 管理员接口 ------------------------------ */
+
+async function fetchCatalog(env, search, cateId, type) {
+  const s = String(search || '').trim();
+  const c = String(cateId || '').trim();
+  const t = String(type || '').trim();
+  const key = [s, c, t].join('|');
+  const cached = catalogCache.get(key);
+  if (cached && Date.now() - cached.at < CATALOG_CACHE_TTL) return cached.value;
+  const query = { search: s };
+  if (c !== '') query.cate_id = c;
+  if (t !== '') query.type = t;
+  const r = await duo(env, 'GET', '/api/reseller/apps', { query });
+  if (!r.ok) return { ok: false, msg: r.msg, raw: r.raw };
+  const list = asList(r.data).map(normalizeCatalogItem).filter(Boolean);
+  const value = { ok: true, list };
+  catalogCache.set(key, { at: Date.now(), value });
+  if (catalogCache.size > 200) catalogCache.clear();
+  return value;
+}
+
+async function handleAdminApps(env, url) {
+  const search = url.searchParams.get('search') || url.searchParams.get('name') || '';
+  const cateId = url.searchParams.get('cate_id') || '';
+  const type = url.searchParams.get('type') || '';
+  const page = Math.max(1, parseInt(url.searchParams.get('page') || '1', 10) || 1);
+  const pageSize = Math.min(100, Math.max(1, parseInt(url.searchParams.get('pageSize') || '30', 10) || 30));
+  const r = await fetchCatalog(env, search, cateId, type);
+  if (!r.ok) return json({ ok: false, msg: r.msg || '获取应用目录失败', raw: r.raw || undefined }, 502);
+  const total = r.list.length;
+  const list = r.list.slice((page - 1) * pageSize, page * pageSize);
+  return json({ ok: true, count: total, page, pageSize, list });
+}
+
+function readBalance(data) {
+  if (typeof data === 'number' || typeof data === 'string') return toNumberOrNull(data);
+  if (!data || typeof data !== 'object') return null;
+  const direct = toNumberOrNull(pick(data, ['balance', 'money', 'amount', 'wallet', 'available', 'balance_usd', 'usd']));
+  if (direct !== null) return direct;
+  for (const k of ['user', 'account', 'wallet', 'info']) {
+    if (data[k] && typeof data[k] === 'object') {
+      const n = readBalance(data[k]);
+      if (n !== null) return n;
+    }
+  }
+  return null;
+}
+
+async function handleAdminAccount(env) {
+  const results = await Promise.all([
+    duo(env, 'GET', '/api/reseller/balance'),
+    duo(env, 'GET', '/api/reseller/me'),
+  ]);
+  const bal = results[0];
+  const me = results[1];
+  let name = '';
+  let email = '';
+  let balance = null;
+  if (bal.ok) balance = readBalance(bal.data);
+  if (me.ok && me.data && typeof me.data === 'object') {
+    const d = me.data;
+    const u = (d.user && typeof d.user === 'object') ? d.user : d;
+    name = String(pick(u, ['name', 'username', 'nickname', 'account']) || '');
+    email = String(pick(u, ['email', 'mail']) || '');
+    if (balance === null) balance = readBalance(d);
+  }
+  return json({ ok: true, name, email, balance, msg: (!bal.ok && !me.ok) ? (bal.msg || me.msg) : '' });
+}
+
+async function handleAdminDiagnostics(env) {
+  const cfg = getConfig(env);
+  const store = resolveStore(env);
+  const results = await Promise.all([
+    duo(env, 'GET', '/api/reseller/me'),
+    duo(env, 'GET', '/api/reseller/balance'),
+    duo(env, 'GET', '/api/reseller/apps', { query: { search: '', type: '1' } }),
+    duo(env, 'GET', '/api/reseller/orders', { query: { limit: 5 } }),
+  ]);
+  const me = results[0];
+  const bal = results[1];
+  const apps = results[2];
+  const orders = results[3];
+  const brief = (r) => ({ ok: r.ok, status: r.status, msg: r.msg });
+  return json({
+    ok: true,
+    config: {
+      apiBase: cfg.apiBase,
+      apiKeyConfigured: !!cfg.apiKey,
+      apiKeyLength: cfg.apiKey.length,
+      storage: isD1(store) ? 'd1' : isKV(store) ? 'kv' : 'none',
+    },
+    me: { ...brief(me), payload: me.raw },
+    balance: { ...brief(bal), payload: bal.raw },
+    apps: { ...brief(apps), count: asList(apps.data).length, first: asList(apps.data).slice(0, 2), payload: apps.ok ? undefined : apps.raw },
+    orders: { ...brief(orders), count: asList(orders.data).length, first: asList(orders.data).slice(0, 2), payload: orders.ok ? undefined : orders.raw },
+  });
+}
+
+async function handleAdminOrders(request, env, url, pathname) {
+  if (request.method === 'GET' && pathname === '/api/admin/orders') {
+    const all = await listOrders(env);
+    const list = all.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0)).map((o) => adminOrder(o, request, env));
+    return json({ ok: true, list });
+  }
+
+  if (request.method === 'POST' && pathname === '/api/admin/orders') {
+    const body = await request.json().catch(() => ({}));
+    const appId = body.appId;
+    const cateId = body.cateId;
+    const appName = String(body.appName || '').trim();
+    const country = String(body.country || '').trim().slice(0, 60);
+    const price = toNumberOrNull(body.price);
+    const type = (body.type === undefined || body.type === null || body.type === '') ? 1 : body.type;
+    if (appId === undefined || appId === null || appId === '' || cateId === undefined || cateId === null || cateId === '') {
+      return json({ ok: false, msg: '请先选择应用（缺少 app_id / cate_id）' }, 400);
+    }
+    const totalUses = Math.min(100, Math.max(1, parseInt(body.totalUses, 10) || 1));
+    const expiresInHours = Math.min(24 * 90, Math.max(0, Number(body.expiresInHours) || 0));
+    const note = String(body.note || '').trim().slice(0, 200);
+    const order = {
+      id: randomId(),
+      appId,
+      cateId,
+      appName: appName || ('App ' + String(appId)),
+      country,
+      price,
+      type,
+      note,
+      totalUses,
+      usedUses: 0,
+      status: 'active',
+      createdAt: Date.now(),
+      expiresAt: expiresInHours > 0 ? Date.now() + expiresInHours * 3600000 : null,
+      records: [],
+    };
+    await putOrder(env, order);
+    return json({ ok: true, order: adminOrder(order, request, env) });
+  }
+
+  const m = pathname.match(/^\/api\/admin\/orders\/([A-Za-z0-9_-]+)$/);
+  if (!m) return json({ ok: false, msg: '接口不存在' }, 404);
+  const id = m[1];
+  const order = await getOrder(env, id);
+  if (!order) return json({ ok: false, msg: '订单不存在' }, 404);
+
+  if (request.method === 'GET') {
+    return json({ ok: true, order: adminOrder(order, request, env) });
+  }
+
+  if (request.method === 'PATCH') {
+    const body = await request.json().catch(() => ({}));
+    if (body.status === 'active' || body.status === 'disabled') order.status = body.status;
+    if (body.totalUses !== undefined) {
+      const n = parseInt(body.totalUses, 10);
+      if (Number.isFinite(n) && n >= (order.usedUses || 0) && n <= 100) order.totalUses = n;
+    }
+    if (body.note !== undefined) order.note = String(body.note || '').trim().slice(0, 200);
+    order.lastActionAt = Date.now();
+    await putOrder(env, order);
+    return json({ ok: true, order: adminOrder(order, request, env) });
+  }
+
+  if (request.method === 'DELETE') {
+    await deleteOrder(env, id);
+    return json({ ok: true });
+  }
+
+  return json({ ok: false, msg: '不支持的请求方法' }, 405);
+}
+
+async function resolveRecordItemId(env, record, force) {
+  if (record.itemId && !force) return true;
+  const list = await fetchRecentOrders(env);
+  const phone = digitsOnly(record.phone);
+  const hit = list.find((e) => phone && digitsOnly(e.number) === phone && e.itemId !== undefined);
+  if (!hit) return false;
+  const id = String(hit.itemId);
+  const changed = id !== String(record.itemId || '');
+  record.itemId = id;
+  return changed;
+}
+
+/* ------------------------------ 买家接口 ------------------------------ */
+
+async function handleOrderApi(request, env, url, pathname) {
+  let m = pathname.match(/^\/api\/order\/([A-Za-z0-9_-]+)$/);
+  if (m && request.method === 'GET') {
+    const order = await getOrder(env, m[1]);
+    if (!order) return json({ ok: false, msg: '订单不存在或链接已失效' }, 404);
+    return json({ ok: true, order: publicOrder(order) });
+  }
+
+  m = pathname.match(/^\/api\/order\/([A-Za-z0-9_-]+)\/phone$/);
+  if (m && request.method === 'POST') {
+    const id = m[1];
+    const initial = await getOrder(env, id);
+    if (!initial) return json({ ok: false, msg: '订单不存在或链接已失效' }, 404);
+    if (initial.status !== 'active') return json({ ok: false, msg: '订单已停用，请联系卖家' }, 400);
+    if (isExpired(initial)) return json({ ok: false, msg: '订单已过期，请联系卖家' }, 400);
+    if (remainingUses(initial) <= 0) return json({ ok: false, msg: '可用次数已用完，请联系卖家' }, 400);
+    try {
+      let resultOrder = null;
+      await withOrderLock(id, async () => {
+        const order = await getOrder(env, id);
+        if (!order || order.status !== 'active' || isExpired(order)) {
+          throw Object.assign(new Error('订单已失效'), { statusCode: 400 });
+        }
+        if ((order.records || []).some((r) => r.status === 'waiting')) {
+          const err = new Error('当前已有正在接收验证码的号码');
+          err.statusCode = 409;
+          err.extra = { order: publicOrder(order) };
+          throw err;
+        }
+        if (remainingUses(order) <= 0) {
+          throw Object.assign(new Error('可用次数已用完，请联系卖家'), { statusCode: 400 });
+        }
+
+        const beforeKeys = await snapshotOrderKeys(env).catch(() => new Set());
+        const buyType = (order.type === undefined || order.type === null || order.type === '') ? 1 : order.type;
+        const buyBody = { app_id: order.appId, app_name: order.appName, cate_id: order.cateId, num: 1, type: buyType };
+        const r = await duo(env, 'POST', '/api/reseller/buy', { body: buyBody });
+        if (!r.ok) throw Object.assign(new Error(r.msg || '购买号码失败'), { statusCode: 502 });
+
+        let p = extractPurchase(r.data);
+        if (!p.itemId || p.number === undefined) {
+          const found = await findNewOrder(env, beforeKeys, p).catch(() => null);
+          if (found) {
+            if (p.itemId === undefined) p.itemId = found.itemId;
+            if (p.number === undefined && found.number !== undefined) p.number = String(found.number);
+            if (p.orderId === undefined) p.orderId = found.orderId;
+          }
+        }
+        const recPrice = (p.price !== null && p.price !== undefined) ? p.price : (order.price === undefined ? null : order.price);
+
+        if (!p.itemId || p.number === undefined || p.number === '') {
+          // 已扣费却拿不到号码/条目：记为失败记录，避免重复扣费
+          order.usedUses = (order.usedUses || 0) + 1;
+          order.records = order.records || [];
+          order.records.push({
+            phone: p.number === undefined ? '' : String(p.number),
+            itemId: p.itemId === undefined ? '' : String(p.itemId),
+            status: 'failed',
+            code: '',
+            content: '',
+            receiveTime: '',
+            acquiredAt: Date.now(),
+            price: recPrice,
+            country: order.country || '',
+            errorMsg: '上游购买已返回，但无法识别号码或条目 ID',
+          });
+          order.lastActionAt = Date.now();
+          await putOrder(env, order);
+          throw Object.assign(new Error('上游购买已返回，但无法识别号码或条目 ID（已扣一次次数）。请管理员打开「API 诊断」查看返回结构'), { statusCode: 502, extra: { order: publicOrder(order) } });
+        }
+
+        order.usedUses = (order.usedUses || 0) + 1;
+        order.records = order.records || [];
+        order.records.push({
+          phone: String(p.number),
+          itemId: String(p.itemId),
+          orderId: p.orderId === undefined ? '' : String(p.orderId),
+          status: 'waiting',
+          code: '',
+          content: '',
+          receiveTime: '',
+          acquiredAt: Date.now(),
+          price: recPrice,
+          country: order.country || '',
+        });
+        order.lastActionAt = Date.now();
+        await putOrder(env, order);
+        resultOrder = publicOrder(order);
+      });
+      return json({ ok: true, order: resultOrder });
+    } catch (e) {
+      const payload = { ok: false, msg: e.message || '获取号码失败' };
+      if (e.extra && e.extra.order) payload.order = e.extra.order;
+      return json(payload, e.statusCode || 500);
+    }
+  }
+
+  // GET /api/order/:id/code?phone=xxx
+  m = pathname.match(/^\/api\/order\/([A-Za-z0-9_-]+)\/code$/);
+  if (m && request.method === 'GET') {
+    const id = m[1];
+    const order = await getOrder(env, id);
+    if (!order) return json({ ok: false, msg: '订单不存在或链接已失效' }, 404);
+    if (order.status !== 'active') return json({ ok: false, msg: '订单已停用，请联系卖家' }, 400);
+    const phone = String(url.searchParams.get('phone') || '').trim();
+    const records = order.records || [];
+    let record = records.find((r) => r.phone === phone && r.status === 'waiting') || records.find((r) => r.phone === phone) || null;
+    if (!record) return json({ ok: false, msg: '号码不属于该订单' }, 404);
+    if (record.status === 'received') {
+      return json({ ok: true, found: true, record: publicRecord(record), order: publicOrder(order) });
+    }
+    if (record.status !== 'waiting') {
+      return json({ ok: true, found: false, record: publicRecord(record), order: publicOrder(order) });
+    }
+
+    if (!record.itemId) {
+      const resolved = await resolveRecordItemId(env, record).catch(() => false);
+      if (resolved) await putOrder(env, order);
+    }
+    if (!record.itemId) {
+      return json({ ok: true, found: false, upstreamMsg: '缺少短信条目 ID（item_id），请管理员查看 API 诊断', record: publicRecord(record), order: publicOrder(order) });
+    }
+
+    let r = await duo(env, 'GET', '/api/reseller/sms/' + encodeURIComponent(record.itemId), {});
+    if (!r.ok && (r.status === 404 || /不存在|not\s*found/i.test(r.msg || ''))) {
+      const changed = await resolveRecordItemId(env, record, true).catch(() => false);
+      if (changed) {
+        await putOrder(env, order);
+        r = await duo(env, 'GET', '/api/reseller/sms/' + encodeURIComponent(record.itemId), {});
+      }
+    }
+    if (!r.ok) {
+      return json({ ok: true, found: false, upstreamMsg: r.msg, record: publicRecord(record), order: publicOrder(order) });
+    }
+
+    const msgs = normalizeSmsList(r.data);
+    if (!msgs.length) {
+      return json({ ok: true, found: false, record: publicRecord(record), order: publicOrder(order) });
+    }
+    let chosen = msgs.find((x) => x.code) || msgs[0];
+    if (msgs.length > 1) {
+      const withTs = msgs.map((x) => ({ x, t: parseLooseTime(x.time) })).filter((o) => !isNaN(o.t));
+      if (withTs.length === msgs.length) {
+        withTs.sort((a, b) => a.t - b.t);
+        const latest = withTs[withTs.length - 1];
+        chosen = latest.x.code ? latest.x : ((withTs.slice().reverse().find((o) => o.x.code) || latest).x);
+      }
+    }
+    record.code = chosen.code || '';
+    record.content = chosen.content || '';
+    record.receiveTime = chosen.time || new Date().toISOString();
+    record.status = 'received';
+    order.lastActionAt = Date.now();
+    await putOrder(env, order);
+    return json({ ok: true, found: true, record: publicRecord(record), order: publicOrder(order) });
+  }
+
+  return json({ ok: false, msg: '接口不存在' }, 404);
+}
+
+/* ------------------------------ Pages Function 入口 ------------------------------ */
+
+async function handleApi(request, env) {
+  const url = new URL(request.url);
+  let pathname;
+  try {
+    pathname = decodeURIComponent(url.pathname);
+  } catch (e) {
+    return json({ ok: false, msg: '非法请求' }, 400);
+  }
+
+  try {
+    if (pathname === '/api/health') {
+      const store = resolveStore(env);
+      const cfg = getConfig(env);
+      return json({
+        ok: true,
+        time: Date.now(),
+        storage: isD1(store) ? 'd1' : isKV(store) ? 'kv' : 'none',
+        apiKeyConfigured: !!cfg.apiKey,
+      });
+    }
+
+    if (pathname === '/api/admin/login' && request.method === 'POST') {
+      const body = await request.json().catch(() => ({}));
+      if (timingSafeEqualText(body.password, getConfig(env).adminPassword)) return json({ ok: true });
+      return json({ ok: false, msg: '密码错误' }, 401);
+    }
+
+    if (!resolveStore(env)) return json({ ok: false, msg: NO_STORE_MSG }, 500);
+
+    if (pathname.startsWith('/api/admin/')) {
+      if (!requireAdmin(request, env)) return json({ ok: false, msg: '管理员密码错误或未登录' }, 401);
+      if (pathname === '/api/admin/apps' && request.method === 'GET') {
+        return await handleAdminApps(env, url);
+      }
+      if (pathname === '/api/admin/account' && request.method === 'GET') {
+        return await handleAdminAccount(env);
+      }
+      if (pathname === '/api/admin/diagnostics' && request.method === 'GET') {
+        return await handleAdminDiagnostics(env);
+      }
+      if (pathname === '/api/admin/orders' || pathname.startsWith('/api/admin/orders/')) {
+        return await handleAdminOrders(request, env, url, pathname);
+      }
+      return json({ ok: false, msg: '接口不存在' }, 404);
+    }
+
+    if (pathname.startsWith('/api/order/')) {
+      return await handleOrderApi(request, env, url, pathname);
+    }
+
+    return json({ ok: false, msg: '接口不存在' }, 404);
+  } catch (e) {
+    console.error('[pages-fn] 未处理异常:', e && e.stack ? e.stack : e);
+    return json({ ok: false, msg: '服务端未配置 API_KEY 或内部错误：' + (e && e.message ? e.message : '未知错误') }, 500);
+  }
+}
+
+export async function onRequest(context) {
+  return handleApi(context.request, context.env);
+}

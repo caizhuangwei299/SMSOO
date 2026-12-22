@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#f4f6fb">
+  <title>验证码接收</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div class="buyer-page">
+    <div class="buyer-wrap">
+      <div class="buyer-header">
+        <div class="logo-row"><span class="brand-logo">S</span> 验证码接收</div>
+      </div>
+
+      <!-- 加载中 -->
+      <div id="loadingCard" class="buyer-card center-box">
+        <div class="spinner" style="margin:0 auto 12px"></div>
+        <p style="margin:0">正在加载订单信息...</p>
+      </div>
+
+      <!-- 错误 -->
+      <div id="errorCard" class="buyer-card center-box" style="display:none">
+        <div class="big-icon">🔗</div>
+        <h3 id="errorTitle">订单不存在</h3>
+        <p id="errorMsg">链接可能已失效，请联系卖家重新获取。</p>
+      </div>
+
+      <!-- 主内容 -->
+      <div id="mainView" style="display:none">
+        <div class="buyer-card">
+          <div class="buyer-project">
+            <div class="pname" id="projectName"></div>
+            <div class="pcode" id="projectCode"></div>
+            <div class="note" id="orderNote" style="display:none"></div>
+            <div class="buyer-meta" id="orderMeta"></div>
+          </div>
+          <div id="actionArea"></div>
+        </div>
+
+        <div class="buyer-card" id="historyCard" style="display:none">
+          <div class="history-title"><span>接码记录</span><span id="historyCount" style="font-size:12px;color:var(--muted);font-weight:500"></span></div>
+          <div id="historyList"></div>
+        </div>
+
+        <div class="footer-note">
+          收到验证码后请尽快使用；如需新号码可点击「再获取一个号码」<br>
+          请勿将号码用于任何违法违规用途
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toastWrap" class="toast-wrap"></div>
+  <script src="/order.js"></script>
+</body>
+</html>
