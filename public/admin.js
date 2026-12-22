@@ -291,7 +291,6 @@ function orderStatusBadge(o) {
 function recordStatusText(r) {
   if (r.status === 'waiting') return '等待短信';
   if (r.status === 'received') return r.code ? ('验证码 ' + r.code) : '已收到短信';
-  if (r.status === 'expired') return '已超时停用';
   if (r.status === 'failed') return '取号异常';
   return r.status;
 }
@@ -308,10 +307,10 @@ function renderOrders() {
   $('orderEmpty').style.display = 'none';
   wrap.innerHTML = list.map((o) => {
     const records = (o.records || []).slice(-4).reverse().map((r) => {
-      const cls = r.status === 'received' ? 'green' : r.status === 'waiting' ? 'blue' : (r.status === 'failed' || r.status === 'expired') ? 'orange' : 'gray';
+      const cls = r.status === 'received' ? 'green' : r.status === 'waiting' ? 'blue' : r.status === 'failed' ? 'orange' : 'gray';
       const txt = r.status === 'received' && r.code ? r.code : recordStatusText(r);
       const tail = r.phone ? r.phone.slice(-4) : '—';
-      const title = [r.phone, r.errorMsg].filter(Boolean).join(' · ');
+      const title = r.phone || r.errorMsg || '';
       return `<span class="badge ${cls}" title="${escapeHtml(title)}">${escapeHtml(tail)} · ${escapeHtml(txt)}</span>`;
     }).join('');
     const expireText = o.expiresAt ? fmtTime(o.expiresAt) : '永久有效';
