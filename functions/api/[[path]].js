@@ -278,7 +278,7 @@ function toNumberOrNull(v) {
 function asList(data) {
   if (Array.isArray(data)) return data;
   if (!data || typeof data !== 'object') return [];
-  for (const k of ['list', 'items', 'rows', 'records', 'apps', 'orders', 'sms', 'messages', 'results']) {
+  for (const k of ['list', 'items', 'rows', 'records', 'apps', 'orders', 'order_list', 'orderList', 'numbers', 'number_list', 'numberList', 'sms', 'messages', 'results', 'data', 'details', 'history']) {
     if (Array.isArray(data[k])) return data[k];
   }
   return [];
@@ -319,36 +319,133 @@ function normalizeCatalogItem(x) {
   };
 }
 
+// 只接受看起来像手机号的 7~15 位数字（可带 + 号/空格/横线），避免把数量 num=1 之类误当号码
+function cleanPhone(v) {
+  if (typeof v === 'number') {
+    const s = String(v);
+    return /^\d{7,15}$/.test(s) ? s : undefined;
+  }
+  if (typeof v !== 'string') return undefined;
+  const s = v.trim();
+  if (!s || s.length > 24) return undefined;
+  const compact = s.replace(/[\s\-().]/g, '');
+  if (/^\+?\d{7,15}$/.test(compact)) return compact;
+  return undefined;
+}
+
+const PHONE_KEYS = [
+  'phone_number', 'phoneNumber', 'phone_num', 'phoneNo', 'phone_no', 'phoneno', 'number',
+  'phone', 'mobile_number', 'mobileNumber', 'mobile', 'receive_phone', 'virtual_number',
+  'virtualNumber', 'msisdn', 'tel', 'telephone', 'wa_number', 'waNumber', 'whatsapp',
+];
+
+function getPhone(obj, keys) {
+  if (!obj || typeof obj !== 'object') return undefined;
+  for (const k of keys) {
+    const p = cleanPhone(obj[k]);
+    if (p !== undefined) return p;
+  }
+  return undefined;
+}
+
 function extractOrderEntry(x) {
   if (!x || typeof x !== 'object') return null;
+  const itemId = pick(x, ['item_id', 'itemId', 'itemid', 'item_no', 'itemNo', 'order_item_id', 'orderItemId',
+    'number_id', 'numberId', 'record_id', 'recordId', 'sms_id', 'smsId', 'activation_id', 'activationId']);
   return {
-    itemId: pick(x, ['item_id', 'itemId', 'itemid', 'number_id', 'numberId', 'id']),
-    number: pick(x, ['number', 'phone', 'phone_number', 'phoneNumber', 'num', 'mobile', 'tel', 'phone_no']),
-    orderId: pick(x, ['order_id', 'orderId', 'oid']),
+    itemId: itemId !== undefined ? itemId : pick(x, ['id']),
+    number: getPhone(x, PHONE_KEYS),
+    orderId: pick(x, ['order_id', 'orderId', 'oid', 'order_no', 'orderNo']),
     appId: pick(x, ['app_id', 'appId', 'appid']),
     appName: pick(x, ['app_name', 'appName', 'name']),
     createdAt: pick(x, ['created_at', 'createdAt', 'time', 'create_time']),
   };
 }
 
-function extractPurchase(data) {
-  let d = Array.isArray(data) ? data[0] : data;
-  if (!d || typeof d !== 'object') return {};
-  const direct = pick(d, ['item_id', 'itemId', 'number', 'phone', 'phone_number', 'phoneNumber', 'id']);
-  if (direct === undefined) {
-    for (const k of ['item', 'order', 'record', 'result', 'number_info']) {
-      if (d[k] && typeof d[k] === 'object' && !Array.isArray(d[k])) { d = d[k]; break; }
+// 递归（广度优先、限制深度）在购买返回里寻找号码 / 条目 ID / 订单号，兼容嵌套很深的返回结构
+function deepFindPurchase(data) {
+  const result = { itemId: undefined, number: undefined, orderId: undefined, price: null, appId: undefined };
+  const seen = new Set();
+  const queue = [{ v: data, depth: 0 }];
+  let visited = 0;
+  while (queue.length && visited < 120) {
+    const cur = queue.shift();
+    const v = cur.v;
+    if (!v || typeof v !== 'object' || cur.depth > 6 || seen.has(v)) continue;
+    seen.add(v);
+    visited++;
+    if (Array.isArray(v)) {
+      for (const item of v.slice(0, 10)) queue.push({ v: item, depth: cur.depth + 1 });
+      continue;
+    }
+    if (result.number === undefined) {
+      const p = getPhone(v, PHONE_KEYS);
+      if (p !== undefined) result.number = p;
+    }
+    if (result.itemId === undefined) {
+      const id = pick(v, ['item_id', 'itemId', 'itemid', 'item_no', 'itemNo', 'order_item_id', 'orderItemId',
+        'number_id', 'numberId', 'record_id', 'recordId', 'sms_id', 'smsId', 'activation_id', 'activationId']);
+      if (id !== undefined && (typeof id === 'string' || typeof id === 'number')) result.itemId = id;
+      else if (result.number !== undefined && (typeof v.id === 'string' || typeof v.id === 'number')) result.itemId = v.id;
+    }
+    if (result.orderId === undefined) {
+      const oid = pick(v, ['order_id', 'orderId', 'oid', 'order_no', 'orderNo']);
+      if (oid !== undefined && (typeof oid === 'string' || typeof oid === 'number')) result.orderId = oid;
+    }
+    if (result.appId === undefined) {
+      const aid = pick(v, ['app_id', 'appId', 'appid']);
+      if (aid !== undefined) result.appId = aid;
+    }
+    if (result.price === null) {
+      const pr = toNumberOrNull(pick(v, ['price', 'cost', 'unit_price', 'unitPrice', 'pay_price', 'payPrice']));
+      if (pr !== null && pr > 0) result.price = pr;
+    }
+    for (const val of Object.values(v)) {
+      if (val && typeof val === 'object' && !seen.has(val) && queue.length < 90) {
+        queue.push({ v: val, depth: cur.depth + 1 });
+      }
     }
   }
-  const e = extractOrderEntry(d) || {};
+  return result;
+}
+
+function extractPurchase(data) {
+  const deep = deepFindPurchase(data);
+  let d = Array.isArray(data) ? data[0] : data;
+  let base = {};
+  if (d && typeof d === 'object') {
+    const direct = pick(d, ['item_id', 'itemId', 'number', 'phone', 'phone_number', 'phoneNumber', 'id']);
+    if (direct === undefined) {
+      for (const k of ['item', 'order', 'record', 'result', 'number_info', 'data']) {
+        if (d[k] && typeof d[k] === 'object' && !Array.isArray(d[k])) { d = d[k]; break; }
+      }
+    }
+    base = extractOrderEntry(d) || {};
+  }
+  const itemId = base.itemId !== undefined ? base.itemId : deep.itemId;
+  const number = base.number !== undefined ? base.number : deep.number;
+  const orderId = base.orderId !== undefined ? base.orderId : deep.orderId;
+  const appId = base.appId !== undefined ? base.appId : deep.appId;
+  const price = toNumberOrNull(d && typeof d === 'object' ? pick(d, ['price', 'cost', 'unit_price', 'unitPrice', 'pay_price', 'payPrice']) : undefined);
   return {
-    itemId: e.itemId,
-    number: e.number === undefined ? undefined : String(e.number),
-    orderId: e.orderId,
-    appId: e.appId,
-    appName: e.appName,
-    price: toNumberOrNull(pick(d, ['price', 'cost', 'amount', 'fee'])),
+    itemId,
+    number: number === undefined ? undefined : String(number),
+    orderId,
+    appId,
+    appName: base.appName,
+    price: price !== null ? price : deep.price,
   };
+}
+
+// 诊断用：裁剪过长的字符串/数组/嵌套，避免保存的调试 JSON 过大
+function pruneForDebug(v, depth = 0) {
+  if (typeof v === 'string') return v.length > 800 ? v.slice(0, 800) + '...[truncated]' : v;
+  if (v === null || typeof v !== 'object') return v;
+  if (depth > 6) return '[deep]';
+  if (Array.isArray(v)) return v.slice(0, 20).map((x) => pruneForDebug(x, depth + 1));
+  const out = {};
+  for (const [k, val] of Object.entries(v)) out[k] = pruneForDebug(val, depth + 1);
+  return out;
 }
 
 function normalizeSmsList(data) {
@@ -447,29 +544,46 @@ function flattenOrderEntries(data) {
   return out;
 }
 
-async function fetchRecentOrders(env) {
-  const r = await duo(env, 'GET', '/api/reseller/orders', { query: { limit: 20 } });
-  if (!r.ok) return [];
+async function fetchRecentOrdersRaw(env, limit) {
+  const r = await duo(env, 'GET', '/api/reseller/orders', { query: { limit: limit || 50 } });
+  if (!r.ok) return null;
   return flattenOrderEntries(r.data);
+}
+
+async function fetchRecentOrders(env, limit) {
+  const list = await fetchRecentOrdersRaw(env, limit);
+  return list || [];
 }
 
 const entryKey = (e) => String(e && e.itemId !== undefined ? e.itemId : '') + '|' + digitsOnly(e && e.number);
 
 async function snapshotOrderKeys(env) {
-  const list = await fetchRecentOrders(env);
+  const list = await fetchRecentOrdersRaw(env, 100);
+  if (!list) return null;
   return new Set(list.map(entryKey));
 }
 
 async function findNewOrder(env, beforeKeys, hint) {
-  const after = await fetchRecentOrders(env);
-  const fresh = after.filter((e) => !beforeKeys.has(entryKey(e)));
+  if (!beforeKeys) return null;
   const hintPhone = digitsOnly(hint && hint.number);
   const hintItem = hint && hint.itemId !== undefined ? String(hint.itemId) : '';
-  let hit = null;
-  if (hintPhone) hit = fresh.find((e) => digitsOnly(e.number) === hintPhone && e.itemId !== undefined);
-  if (!hit && hintItem) hit = fresh.find((e) => String(e.itemId) === hintItem);
-  if (!hit) hit = fresh.find((e) => e.itemId !== undefined && e.number !== undefined);
-  return hit || null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (attempt > 0) await new Promise((res) => setTimeout(res, 600 * attempt));
+    const after = await fetchRecentOrdersRaw(env, 100);
+    if (!after) continue;
+    const fresh = after.filter((e) => !beforeKeys.has(entryKey(e)));
+    let hit = null;
+    if (hintPhone) hit = fresh.find((e) => digitsOnly(e.number) === hintPhone && e.itemId !== undefined);
+    if (!hit && hintItem) hit = fresh.find((e) => String(e.itemId) === hintItem);
+    if (!hit) hit = fresh.find((e) => e.itemId !== undefined && e.number !== undefined);
+    if (hit) return hit;
+    // 列表里原本就有的条目（例如翻页/缓存导致没出现在差集里）：按提示的号码或条目 ID 直接匹配
+    let direct = null;
+    if (hintPhone) direct = after.find((e) => digitsOnly(e.number) === hintPhone && e.itemId !== undefined);
+    if (!direct && hintItem) direct = after.find((e) => String(e.itemId) === hintItem);
+    if (direct) return direct;
+  }
+  return null;
 }
 
 /* ------------------------------ 订单视图 ------------------------------ */
@@ -601,12 +715,17 @@ async function handleAdminDiagnostics(env) {
     duo(env, 'GET', '/api/reseller/me'),
     duo(env, 'GET', '/api/reseller/balance'),
     duo(env, 'GET', '/api/reseller/apps', { query: { search: '', type: '1' } }),
-    duo(env, 'GET', '/api/reseller/orders', { query: { limit: 5 } }),
+    duo(env, 'GET', '/api/reseller/orders', { query: { limit: 10 } }),
   ]);
   const me = results[0];
   const bal = results[1];
   const apps = results[2];
   const orders = results[3];
+  let lastBuy = null;
+  try {
+    const rawDebug = await getSetting(env, 'last_buy_debug');
+    if (rawDebug) { try { lastBuy = JSON.parse(rawDebug); } catch (e) { lastBuy = { rawText: String(rawDebug).slice(0, 4000) }; } }
+  } catch (e) { /* ignore */ }
   const brief = (r) => ({ ok: r.ok, status: r.status, msg: r.msg });
   return json({
     ok: true,
@@ -621,7 +740,8 @@ async function handleAdminDiagnostics(env) {
     me: { ...brief(me), payload: me.raw },
     balance: { ...brief(bal), payload: bal.raw },
     apps: { ...brief(apps), count: asList(apps.data).length, first: asList(apps.data).slice(0, 2), payload: apps.ok ? undefined : apps.raw },
-    orders: { ...brief(orders), count: asList(orders.data).length, first: asList(orders.data).slice(0, 2), payload: orders.ok ? undefined : orders.raw },
+    orders: { ...brief(orders), count: asList(orders.data).length, first: asList(orders.data).slice(0, 3), payload: orders.raw },
+    lastBuy,
   });
 }
 
@@ -745,7 +865,7 @@ async function handleAdminOrders(request, env, url, pathname) {
 
 async function resolveRecordItemId(env, record, force) {
   if (record.itemId && !force) return true;
-  const list = await fetchRecentOrders(env);
+  const list = await fetchRecentOrders(env, 100);
   const phone = digitsOnly(record.phone);
   const hit = list.find((e) => phone && digitsOnly(e.number) === phone && e.itemId !== undefined);
   if (!hit) return false;
@@ -790,21 +910,38 @@ async function handleOrderApi(request, env, url, pathname) {
           throw Object.assign(new Error('可用次数已用完，请联系卖家'), { statusCode: 400 });
         }
 
-        const beforeKeys = await snapshotOrderKeys(env).catch(() => new Set());
+        const beforeKeys = await snapshotOrderKeys(env).catch(() => null);
         const buyType = (order.type === undefined || order.type === null || order.type === '') ? 1 : order.type;
         const buyBody = { app_id: order.appId, app_name: order.appName, cate_id: order.cateId, num: 1, type: buyType };
         const r = await duo(env, 'POST', '/api/reseller/buy', { body: buyBody });
         if (!r.ok) throw Object.assign(new Error(r.msg || '购买号码失败'), { statusCode: 502 });
 
         let p = extractPurchase(r.data);
+        let foundByOrders = false;
         if (!p.itemId || p.number === undefined) {
           const found = await findNewOrder(env, beforeKeys, p).catch(() => null);
           if (found) {
+            foundByOrders = true;
             if (p.itemId === undefined) p.itemId = found.itemId;
             if (p.number === undefined && found.number !== undefined) p.number = String(found.number);
             if (p.orderId === undefined) p.orderId = found.orderId;
           }
         }
+        // 保存最近一次购买的上游原始返回，供管理台「API 诊断」核对字段结构（仅管理员可见，不含 API 密钥）
+        try {
+          const debugPayload = pruneForDebug({
+            at: Date.now(),
+            orderId: order.id,
+            ok: r.ok,
+            status: r.status,
+            msg: r.msg,
+            request: buyBody,
+            parsed: p,
+            foundByOrders,
+            response: r.raw,
+          });
+          await setSetting(env, 'last_buy_debug', JSON.stringify(debugPayload));
+        } catch (e) { /* 调试信息保存失败不影响主流程 */ }
         const recPrice = (p.price !== null && p.price !== undefined) ? p.price : (order.price === undefined ? null : order.price);
 
         if (!p.itemId || p.number === undefined || p.number === '') {

@@ -111,7 +111,10 @@ SMS Duo 文档只给出了接口清单和参数，没有公布成功响应的 JS
 - 购买返回：`item_id/itemId/id`、`number/phone/phone_number`、`order_id`。若购买返回里没有号码或 item_id，会自动调用 `/api/reseller/orders` 对比购买前后新增条目补齐；短信轮询返回 404 时也会按号码回查 orders 纠正 item_id；
 - 短信字段：`content/text/body/sms`、`code/otp/verify_code`；若没有 code 字段，会从正文提取（支持「验证码是 123456」「G-123456」「code: 123456」等格式）。
 
-如果真实账号的返回结构与上面都不同，请点「API 诊断」把原始返回发给开发者，按真实字段微调 `normalizeCatalogItem`、`extractPurchase`、`normalizeSmsList` 三处即可。
+- 购买返回解析已加强：会递归（最多 6 层）在返回 JSON 里查找号码（`phone/phone_number/phone_no/mobile/number/...`，必须是 7~15 位数字，避免把 `num=1` 当号码）与条目 ID（`item_id/itemId/id/order_item_id/...`）；如果仍缺字段，会多次重试 `/api/reseller/orders`（limit=100）按购买前后差集 + 号码/条目 ID 回查补齐；
+- 每次购买后会把上游原始返回（裁剪过长字段、不含 API 密钥）存为 `last_buy_debug`，在「API 诊断」的 `lastBuy` 中可以看到 request / response / parsed / foundByOrders，`orders.raw` 也能看到订单列表原始结构。
+
+如果真实账号的返回结构与上面都不同，请点「API 诊断」把 `lastBuy` 和 `orders` 的原始返回发给开发者，按真实字段微调 `extractPurchase` / `normalizeCatalogItem` / `normalizeSmsList` 即可。
 
 ## 七、常见问题
 
@@ -125,6 +128,7 @@ SMS Duo 文档只给出了接口清单和参数，没有公布成功响应的 JS
 | 买家点获取号码提示“余额不足” | SMS Duo 钱包余额不足，去网页控制台充值（支付宝 / USDT） |
 | 提示 429 或“请求过于频繁” | 触发上游限流，稍等再试；页面轮询已按官方建议设为 5 秒 |
 | 买家链接是 localhost | 用 `*.pages.dev` 域名打开后台再复制，或配置 `PUBLIC_BASE_URL` |
+| 取号页面提示“上游购买已返回，但无法识别号码或条目 ID” | 已扣余额但 buy 返回字段没解析出来，且 orders 回查也没找到；本版本已加递归解析和回查重试。若仍出现，点「API 诊断」把 `lastBuy`、`orders.raw` 发给开发者按真实结构微调；同时去 SMS Duo 后台看该时间是否已生成号码 |
 | 取号成功但一直不显示验证码 | 号码可能收不到码，让买家点「再获取一个号码」换号（会再扣一次余额）；或检查诊断里 sms 接口返回 |
 
 ## 八、本地开发（可选）
