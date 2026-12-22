@@ -11,6 +11,31 @@ let tickTimer = null;
 let syncTimer = null;
 let lastViewKey = '';
 
+// 自动查询最多持续 10 分钟；到点只暂停轮询，不标记号码失效、不给“获取新号”按钮
+const AUTO_POLL_WINDOW_MS = 10 * 60 * 1000;
+
+function resumeStorageKey(phone) {
+  return 'smsduo_resume:' + ORDER_ID + ':' + phone;
+}
+
+function getResumeAt(phone) {
+  try { return Number(localStorage.getItem(resumeStorageKey(phone))) || 0; } catch (e) { return 0; }
+}
+
+function setResumeAt(phone, ts) {
+  try { localStorage.setItem(resumeStorageKey(phone), String(ts)); } catch (e) { /* 忽略隐私模式限制 */ }
+}
+
+function waitingStartAt(w) {
+  const acquired = Number(w && w.acquiredAt) || 0;
+  const resumed = getResumeAt(w && w.phone);
+  return Math.max(acquired, resumed) || Date.now();
+}
+
+function isAutoPollPaused(w) {
+  return !!(w && Date.now() - waitingStartAt(w) >= AUTO_POLL_WINDOW_MS);
+}
+
 function escapeHtml(s) {
   return String(s === null || s === undefined ? '' : s)
     .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
@@ -130,12 +155,31 @@ function renderWaiting(w) {
   const sub = [];
   if (w.country) sub.push(w.country);
   if (w.price !== null && w.price !== undefined) sub.push('$' + Number(w.price).toFixed(2));
-  $('actionArea').innerHTML = `
+  const head = `
     <div class="number-box">
       <div class="number-label">你的手机号</div>
       <div class="phone-number" id="phoneText">${escapeHtml(phone)}</div>
       ${sub.length ? `<div class="phone-sub">${escapeHtml(sub.join(' · '))}</div>` : ''}
+    </div>`;
+  if (isAutoPollPaused(w)) {
+    $('actionArea').innerHTML = `
+    ${head}
+    <div class="status-banner info" style="margin-top:14px">已暂停自动查询</div>
+    <div style="text-align:center;margin-top:10px;font-size:13px;color:var(--muted);line-height:1.7">
+      已等待 <span id="elapsedText" style="font-weight:700;color:var(--primary)">0</span> 秒仍未收到短信<br>
+      为节省查询次数，已暂停自动查询（号码仍然有效）<br>
+      收到短信后请点击下方按钮继续查询验证码
     </div>
+    <div class="action-stack" style="margin-top:14px">
+      <button id="resumePollBtn" class="btn btn-primary btn-lg btn-block">继续获取验证码</button>
+    </div>
+  `;
+    $('resumePollBtn').addEventListener('click', resumePolling);
+    updateWaitingTick();
+    return;
+  }
+  $('actionArea').innerHTML = `
+    ${head}
     <div class="waiting-line"><span class="spinner"></span><span>正在等待短信验证码<span class="dots"></span></span></div>
     <div style="text-align:center;margin-top:8px;font-size:12px;color:var(--muted)">
       已等待 <span id="elapsedText" style="font-weight:700;color:var(--primary)">0</span> 秒 · 每 5 秒自动查询一次
@@ -238,6 +282,14 @@ function updateWaitingTick() {
   const elapsed = Math.max(0, Math.floor((Date.now() - (w.acquiredAt || Date.now())) / 1000));
   const e = $('elapsedText');
   if (e) e.textContent = String(elapsed);
+  if (isAutoPollPaused(w)) {
+    stopPolling();
+    if (lastViewKey !== 'waiting:paused:' + w.phone) {
+      lastViewKey = 'waiting:paused:' + w.phone;
+      renderWaiting(w);
+      renderHistory();
+    }
+  }
 }
 
 function render() {
@@ -248,7 +300,8 @@ function render() {
   const latest = records.length ? records[records.length - 1] : null;
   const stateKey = ':' + order.status + ':' + order.expired + ':' + order.remainingUses;
   let viewKey = 'acquire' + stateKey + ':' + (latest ? latest.status + ':' + (latest.errorMsg || '') : '');
-  if (waiting) viewKey = 'waiting:' + waiting.phone;
+  const paused = waiting && isAutoPollPaused(waiting);
+  if (waiting) viewKey = paused ? ('waiting:paused:' + waiting.phone) : ('waiting:' + waiting.phone);
   else if (latest && latest.status === 'received') viewKey = 'received:' + latest.phone + ':' + (latest.code || '') + ':' + (latest.content || '') + stateKey;
   if (viewKey !== lastViewKey) {
     lastViewKey = viewKey;
@@ -257,7 +310,7 @@ function render() {
     else renderAcquire(latest);
   }
   renderHistory();
-  if (waiting) startPolling(); else stopPolling();
+  if (waiting && !paused && !document.hidden) startPolling(); else stopPolling();
   if (!tickTimer) tickTimer = setInterval(updateWaitingTick, 1000);
 }
 
@@ -327,8 +380,20 @@ function stopPolling() {
   if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
 }
 
+// 手动继续查询：从现在起再自动查询 10 分钟；号码状态不变，不会再扣费
+function resumePolling() {
+  if (!order || !order.waiting) return;
+  const w = order.waiting;
+  setResumeAt(w.phone, Date.now());
+  lastViewKey = '';
+  render();
+  pollCode();
+  toast('已继续查询验证码', 'success');
+}
+
 async function pollCode() {
   if (pollBusy || !order || !order.waiting) return;
+  if (document.hidden || isAutoPollPaused(order.waiting)) { stopPolling(); return; }
   pollBusy = true;
   const phone = order.waiting.phone;
   try {
@@ -365,8 +430,13 @@ async function init() {
   }, 20000);
 
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden && order) {
-      if (order.waiting) pollCode(); else loadOrder(false);
+    if (document.hidden) { stopPolling(); return; }
+    if (!order) return;
+    if (order.waiting) {
+      if (isAutoPollPaused(order.waiting)) { lastViewKey = ''; render(); }
+      else { pollCode(); startPolling(); }
+    } else {
+      loadOrder(false);
     }
   });
 }
