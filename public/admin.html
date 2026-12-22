@@ -33,6 +33,27 @@
     </div>
 
     <div class="container">
+      <!-- API 密钥设置 -->
+      <div class="card" id="apiKeyCard" style="margin-bottom:20px">
+        <div class="card-title">
+          <h2><span class="dot"></span>API 密钥设置</h2>
+          <span id="apiKeyStatus" class="badge gray">读取中...</span>
+        </div>
+        <p class="sub" style="margin:0 0 12px;font-size:13px;color:var(--muted);line-height:1.6">在 SMS Duo 后台「个人资料 → API」生成密钥后粘贴到这里保存。密钥只保存在服务端，买家页面看不到；保存后立即生效，不用重新部署。</p>
+        <div class="search-row">
+          <input id="apiKeyInput" class="input" type="password" placeholder="粘贴 SMS Duo 的 API 密钥" autocomplete="off" spellcheck="false">
+          <button id="apiKeyToggleBtn" class="btn btn-ghost" type="button">显示</button>
+          <button id="apiKeySaveBtn" class="btn btn-primary">保存密钥</button>
+        </div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:10px;flex-wrap:wrap">
+          <span id="apiKeyInfo" style="font-size:12px;color:var(--muted)">读取中...</span>
+          <div style="display:flex;gap:8px">
+            <button id="apiKeyTestBtn" class="btn btn-ghost btn-sm">测试连接</button>
+            <button id="apiKeyClearBtn" class="btn btn-danger btn-sm">清除已保存密钥</button>
+          </div>
+        </div>
+      </div>
+
       <div class="admin-layout">
         <!-- 左侧：创建订单 -->
         <div>

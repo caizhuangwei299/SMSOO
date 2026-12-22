@@ -93,18 +93,95 @@ function resolveStore(env) {
   return values.find(isD1) || values.find(isKV) || null;
 }
 
-const D1_SCHEMA = 'CREATE TABLE IF NOT EXISTS orders (id TEXT PRIMARY KEY, data TEXT NOT NULL, created_at INTEGER NOT NULL)';
+const D1_ORDERS_SCHEMA = 'CREATE TABLE IF NOT EXISTS orders (id TEXT PRIMARY KEY, data TEXT NOT NULL, created_at INTEGER NOT NULL)';
+const D1_SETTINGS_SCHEMA = 'CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL)';
 let d1SchemaReady = false;
 
+// 自动建表 + 修复旧表结构（例如 orders 表存在但缺少 data/created_at 列时自动补列）
 async function ensureD1Schema(db) {
   if (d1SchemaReady) return;
+  await db.prepare(D1_ORDERS_SCHEMA).run();
+  await db.prepare(D1_SETTINGS_SCHEMA).run();
+  let cols = new Set();
   try {
-    await db.prepare(D1_SCHEMA).run();
+    const info = await db.prepare('PRAGMA table_info(orders)').all();
+    cols = new Set(((info && info.results) || []).map((r) => r && r.name).filter(Boolean));
   } catch (e) {
-    console.error('[d1] 自动建表失败，尝试查询确认表是否存在:', e && e.message ? e.message : e);
-    await db.prepare('SELECT 1 FROM orders LIMIT 1').run();
+    console.error('[d1] 读取 orders 表结构失败:', e && e.message ? e.message : e);
+  }
+  if (!cols.has('id')) {
+    // 表结构与预期完全不同（没有 id 主键）：改名备份后重建，避免数据丢失
+    const backup = 'orders_backup_' + Date.now();
+    console.warn('[d1] orders 表结构不兼容（缺少 id 列），已改名为 ' + backup + ' 并重建');
+    await db.prepare('ALTER TABLE orders RENAME TO ' + backup).run();
+    await db.prepare(D1_ORDERS_SCHEMA).run();
+  } else {
+    if (!cols.has('data')) await db.prepare('ALTER TABLE orders ADD COLUMN data TEXT').run();
+    if (!cols.has('created_at')) await db.prepare('ALTER TABLE orders ADD COLUMN created_at INTEGER DEFAULT 0').run();
   }
   d1SchemaReady = true;
+}
+
+const settingKey = (k) => `setting:${k}`;
+
+async function getSetting(env, key) {
+  const store = resolveStore(env);
+  if (isD1(store)) {
+    await ensureD1Schema(store);
+    const row = await store.prepare('SELECT value FROM settings WHERE key = ?').bind(key).first();
+    return row && typeof row.value === 'string' ? row.value : '';
+  }
+  if (isKV(store)) {
+    const raw = await store.get(settingKey(key));
+    return raw ? String(raw) : '';
+  }
+  return '';
+}
+
+async function setSetting(env, key, value) {
+  const store = resolveStore(env);
+  const text = String(value === undefined || value === null ? '' : value);
+  if (isD1(store)) {
+    await ensureD1Schema(store);
+    if (!text) {
+      await store.prepare('DELETE FROM settings WHERE key = ?').bind(key).run();
+      return;
+    }
+    await store.prepare(
+      'INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ' +
+      'ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at'
+    ).bind(key, text, Date.now()).run();
+    return;
+  }
+  if (isKV(store)) {
+    if (!text) {
+      await store.delete(settingKey(key));
+      return;
+    }
+    await store.put(settingKey(key), text);
+    return;
+  }
+  throw new Error(NO_STORE_MSG);
+}
+
+// API 密钥优先级：管理台保存的密钥（存储） > 环境变量 API_KEY
+async function getApiKeyInfo(env) {
+  const cfg = getConfig(env);
+  try {
+    const stored = String(await getSetting(env, 'api_key') || '').trim();
+    if (stored) return { key: stored, source: 'store' };
+  } catch (e) {
+    console.error('[settings] 读取 API 密钥失败:', e && e.message ? e.message : e);
+  }
+  if (cfg.apiKey) return { key: cfg.apiKey, source: 'env' };
+  return { key: '', source: 'none' };
+}
+
+function maskKey(k) {
+  const s = String(k || '');
+  if (!s) return '';
+  if (s.length <= 8) return s.slice(0, 1) + '••••' + s.slice(-1);
+  return s.slice(0, 4) + '••••••' + s.slice(-4);
 }
 
 const orderKey = (id) => `order:${id}`;
@@ -316,12 +393,13 @@ function isUpstreamOk(data, httpStatus) {
 
 async function duo(env, method, pathname, opts = {}) {
   const cfg = getConfig(env);
-  if (!cfg.apiKey) return { ok: false, status: 500, msg: '服务端未配置 API_KEY（SMS Duo API 密钥）', data: null, raw: null };
+  const keyInfo = await getApiKeyInfo(env);
+  if (!keyInfo.key) return { ok: false, status: 500, msg: '服务端未配置 API_KEY（SMS Duo API 密钥），请在管理台「API 密钥」面板中添加', data: null, raw: null };
   const url = new URL(cfg.apiBase + pathname);
   for (const [k, v] of Object.entries(opts.query || {})) {
     if (v !== undefined && v !== null && v !== '') url.searchParams.set(k, v);
   }
-  const headers = { 'X-Api-Key': cfg.apiKey, Accept: 'application/json' };
+  const headers = { 'X-Api-Key': keyInfo.key, Accept: 'application/json' };
   if (opts.body) headers['Content-Type'] = 'application/json';
   let resp;
   let text;
@@ -518,6 +596,7 @@ async function handleAdminAccount(env) {
 async function handleAdminDiagnostics(env) {
   const cfg = getConfig(env);
   const store = resolveStore(env);
+  const keyInfo = await getApiKeyInfo(env);
   const results = await Promise.all([
     duo(env, 'GET', '/api/reseller/me'),
     duo(env, 'GET', '/api/reseller/balance'),
@@ -533,8 +612,10 @@ async function handleAdminDiagnostics(env) {
     ok: true,
     config: {
       apiBase: cfg.apiBase,
-      apiKeyConfigured: !!cfg.apiKey,
-      apiKeyLength: cfg.apiKey.length,
+      apiKeyConfigured: !!keyInfo.key,
+      apiKeySource: keyInfo.source,
+      apiKeyMasked: keyInfo.key ? maskKey(keyInfo.key) : '',
+      apiKeyLength: keyInfo.key.length,
       storage: isD1(store) ? 'd1' : isKV(store) ? 'kv' : 'none',
     },
     me: { ...brief(me), payload: me.raw },
@@ -542,6 +623,52 @@ async function handleAdminDiagnostics(env) {
     apps: { ...brief(apps), count: asList(apps.data).length, first: asList(apps.data).slice(0, 2), payload: apps.ok ? undefined : apps.raw },
     orders: { ...brief(orders), count: asList(orders.data).length, first: asList(orders.data).slice(0, 2), payload: orders.ok ? undefined : orders.raw },
   });
+}
+
+async function handleAdminApiKey(request, env) {
+  if (request.method === 'GET') {
+    const info = await getApiKeyInfo(env);
+    return json({
+      ok: true,
+      configured: !!info.key,
+      source: info.source,
+      masked: info.key ? maskKey(info.key) : '',
+      length: info.key.length,
+    });
+  }
+  if (request.method === 'POST' || request.method === 'PUT') {
+    const body = await request.json().catch(() => ({}));
+    const raw = String(body.apiKey === undefined ? (body.key === undefined ? '' : body.key) : body.apiKey)
+      .replace(/[\s\u200b-\u200d\ufeff]+/g, '');
+    if (!raw) return json({ ok: false, msg: '请填写 API 密钥' }, 400);
+    if (raw.length < 8) return json({ ok: false, msg: 'API 密钥长度过短，请检查是否复制完整' }, 400);
+    if (raw.length > 512) return json({ ok: false, msg: 'API 密钥过长，请检查是否粘贴了多余内容' }, 400);
+    await setSetting(env, 'api_key', raw);
+    catalogCache.clear();
+    const info = await getApiKeyInfo(env);
+    return json({
+      ok: true,
+      msg: 'API 密钥已保存，立即生效',
+      configured: !!info.key,
+      source: info.source,
+      masked: info.key ? maskKey(info.key) : '',
+      length: info.key.length,
+    });
+  }
+  if (request.method === 'DELETE') {
+    await setSetting(env, 'api_key', '');
+    catalogCache.clear();
+    const info = await getApiKeyInfo(env);
+    return json({
+      ok: true,
+      msg: info.key ? '已清除保存的密钥，当前改用环境变量 API_KEY' : '已清除保存的密钥',
+      configured: !!info.key,
+      source: info.source,
+      masked: info.key ? maskKey(info.key) : '',
+      length: info.key.length,
+    });
+  }
+  return json({ ok: false, msg: '不支持的请求方法' }, 405);
 }
 
 async function handleAdminOrders(request, env, url, pathname) {
@@ -804,12 +931,13 @@ async function handleApi(request, env) {
   try {
     if (pathname === '/api/health') {
       const store = resolveStore(env);
-      const cfg = getConfig(env);
+      const keyInfo = await getApiKeyInfo(env);
       return json({
         ok: true,
         time: Date.now(),
         storage: isD1(store) ? 'd1' : isKV(store) ? 'kv' : 'none',
-        apiKeyConfigured: !!cfg.apiKey,
+        apiKeyConfigured: !!keyInfo.key,
+        apiKeySource: keyInfo.source,
       });
     }
 
@@ -832,6 +960,9 @@ async function handleApi(request, env) {
       if (pathname === '/api/admin/diagnostics' && request.method === 'GET') {
         return await handleAdminDiagnostics(env);
       }
+      if (pathname === '/api/admin/api-key' || pathname === '/api/admin/apikey') {
+        return await handleAdminApiKey(request, env);
+      }
       if (pathname === '/api/admin/orders' || pathname.startsWith('/api/admin/orders/')) {
         return await handleAdminOrders(request, env, url, pathname);
       }
@@ -845,7 +976,7 @@ async function handleApi(request, env) {
     return json({ ok: false, msg: '接口不存在' }, 404);
   } catch (e) {
     console.error('[pages-fn] 未处理异常:', e && e.stack ? e.stack : e);
-    return json({ ok: false, msg: '服务端未配置 API_KEY 或内部错误：' + (e && e.message ? e.message : '未知错误') }, 500);
+    return json({ ok: false, msg: '服务端内部错误：' + (e && e.message ? e.message : '未知错误') }, 500);
   }
 }
 

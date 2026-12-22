@@ -2,7 +2,7 @@
 
 这是给 **smsduo.com** 新写的一版：管理后台选应用生成订单链接，买家打开链接后点一次就购买一个号码（从 SMS Duo 余额扣费），页面每 5 秒自动查询该号码收到的短信并显示验证码。
 
-> **建议新建一个私有 GitHub 仓库**（Private），不要复用之前泄露过密钥的公开仓库。`API_KEY` 只放 Cloudflare 的 Secret，不要写进仓库任何文件。
+> **建议新建一个私有 GitHub 仓库**（Private），不要复用之前泄露过密钥的公开仓库。API 密钥既可以放在 Cloudflare 的 Secret `API_KEY`，也可以登录管理台后在页面顶部的「API 密钥设置」面板里填写（页面填写会保存在服务端存储，优先级高于环境变量，买家页面看不到）。不要把密钥写进仓库任何文件。
 
 ## 一、目录结构
 
@@ -16,7 +16,7 @@
 │   ├── order.html / order.js   ← 买家页：取号、每 5 秒轮询验证码、复制、再取一个
 │   ├── style.css
 │   └── _redirects              ← / → /admin，/o/<订单号> → 买家页
-├── schema.sql              ← D1 订单表结构（可选，函数会自动建表）
+├── schema.sql              ← D1 表结构 orders + settings（可选，函数会自动建表并修复旧表）
 ├── .gitignore
 └── README-PAGES.md
 ```
@@ -69,7 +69,7 @@ Settings → Builds & deployments：
 
 - 左侧 **Storage & Databases → D1 → Create database**，名字随意，例如 `smsduo-orders`；
 - 项目 **Settings → Bindings → Add → D1 database**：Variable name 填 `ORDERS`（填其他名字也能自动识别，建议就用 `ORDERS`），Database 选刚建的库；
-- 表 `orders` 不用手动建：第一次请求会自动执行 `CREATE TABLE IF NOT EXISTS`；也可以把根目录 `schema.sql` 的内容贴到 D1 Console 执行；
+- 表 `orders`（订单）和 `settings`（管理台保存的 API 密钥等设置）不用手动建：第一次请求会自动执行 `CREATE TABLE IF NOT EXISTS`；旧表如果缺少 `data` / `created_at` 列也会自动补列修复。也可以把根目录 `schema.sql` 的内容贴到 D1 Console 执行；
 - 同时支持 KV 命名空间，代码会自动识别绑定类型（D1 优先）。
 
 ### 3. 环境变量 / Secret
@@ -84,6 +84,8 @@ Settings → Builds & deployments：
 | `PUBLIC_BASE_URL` | 可不填，默认自动使用当前访问域名 | Text |
 
 > 建议把 `PUBLIC_BASE_URL` 填成正式地址（如 `https://你的项目.pages.dev`），后台生成的订单链接就会统一用这个域名。
+>
+> **API 密钥也可以不在这里配**：登录管理台后，页面顶部有「API 密钥设置」面板，把 SMS Duo 的密钥粘贴进去点「保存密钥」即可立即生效（保存在 D1 `settings` 表 / KV `setting:api_key`），随后点「测试连接」会显示余额。面板保存的密钥优先级高于环境变量 `API_KEY`；清空面板里的密钥后会回退到环境变量。
 
 ### 4. 重新部署一次（必做）
 
@@ -93,8 +95,8 @@ Settings → Builds & deployments：
 
 部署完成后打开 `https://<你的项目>.pages.dev`：
 
-1. `/` 自动跳 `/admin`，输入 `ADMIN_PASSWORD` 登录；右上角「余额」显示 SMS Duo 钱包余额；
-2. 搜索应用（如 Telegram）能出结果，说明 `API_KEY` 生效；
+1. `/` 自动跳 `/admin`，输入 `ADMIN_PASSWORD` 登录；顶部「API 密钥设置」面板显示密钥状态，右上角「余额」显示 SMS Duo 钱包余额；
+2. 如果密钥还没配置：在「API 密钥设置」面板粘贴 SMS Duo 密钥 → 点「保存密钥」→ 自动测试连接并显示余额（状态变为「已配置（已保存）」）；之后搜索应用（如 Telegram）能出结果；
 3. 选应用 → 生成订单链接（`https://<域名>/o/xxxxxxxx`）；
 4. 手机打开链接 → 点「获取手机号」→ 显示号码并每 5 秒自动查询 → 收到后显示验证码，可复制、可「再获取一个号码」；
 5. 浏览器访问 `/api/health`，返回 `{"ok":true,...,"storage":"d1","apiKeyConfigured":true}` 说明 Functions 与存储正常；
@@ -116,7 +118,8 @@ SMS Duo 文档只给出了接口清单和参数，没有公布成功响应的 JS
 | 现象 | 原因 / 解决 |
 |---|---|
 | 访问 `/admin` 404 或返回 HTML 乱页 | Build output directory 不是 `public`，或仓库根目录没有直接放 `functions/`；改完 Retry deployment |
-| 接口提示“服务端未配置 API_KEY” | 没加 `API_KEY` Secret，或加完没重新部署 |
+| 接口提示“服务端未配置 API_KEY”或顶部面板显示「未配置」 | 登录管理台，在「API 密钥设置」面板粘贴 SMS Duo 密钥并点「保存密钥」；或加 `API_KEY` Secret 后重新部署 |
+| 报错 `D1_ERROR: no such column: data` | 旧代码只做了 `CREATE TABLE IF NOT EXISTS`，遇到同名但缺列的旧 `orders` 表不会修复；更新到本版本后会自动检测并补齐 `data` / `created_at` 列（或结构完全不符时改名备份并重建），重新部署即可 |
 | 接口提示“服务端未绑定存储” / `/api/health` 的 `storage` 为 `none` | 没绑定 D1/KV，或绑完没重新部署 |
 | 搜索应用提示 401 / 密钥无效 | `API_KEY` 填错或已在 SMS Duo 后台重置，重新填 Secret 并部署 |
 | 买家点获取号码提示“余额不足” | SMS Duo 钱包余额不足，去网页控制台充值（支付宝 / USDT） |

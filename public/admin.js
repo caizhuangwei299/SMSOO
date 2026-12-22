@@ -94,6 +94,7 @@ function showLogin() {
 function showAdmin() {
   $('loginView').style.display = 'none';
   $('adminView').style.display = 'block';
+  loadApiKey(true);
   if (!refreshTimer) {
     refreshTimer = setInterval(() => { loadOrders(true); loadAccount(true); }, 15000);
   }
@@ -371,6 +372,110 @@ async function loadOrders(silent) {
   }
 }
 
+/* ---------------- API 密钥设置 ---------------- */
+
+let apiKeyVisible = false;
+
+function renderApiKeyInfo(data) {
+  const badge = $('apiKeyStatus');
+  const info = $('apiKeyInfo');
+  const clearBtn = $('apiKeyClearBtn');
+  const testBtn = $('apiKeyTestBtn');
+  if (data && data.configured) {
+    badge.textContent = data.source === 'env' ? '已配置（环境变量）' : '已配置（已保存）';
+    badge.className = 'badge green';
+    let line = '当前密钥：' + (data.masked || '') + '（长度 ' + (data.length || 0) + '）';
+    line += data.source === 'env'
+      ? ' · 来自 Cloudflare 环境变量 API_KEY；在下方保存新密钥会优先使用新密钥'
+      : ' · 保存在服务端数据库';
+    info.textContent = line;
+  } else {
+    badge.textContent = '未配置';
+    badge.className = 'badge red';
+    info.textContent = '尚未配置 API 密钥，搜索应用、购买号码都会失败。请在下方粘贴密钥并点「保存密钥」';
+  }
+  clearBtn.style.display = (data && data.source === 'store') ? '' : 'none';
+  testBtn.style.display = (data && data.configured) ? '' : 'none';
+}
+
+async function loadApiKey(silent) {
+  try {
+    const data = await api('/api/admin/api-key');
+    if (!data.ok) throw new Error(data.msg || '读取 API 密钥状态失败');
+    renderApiKeyInfo(data);
+  } catch (e) {
+    if (!silent) toast(e.message, 'error');
+  }
+}
+
+async function saveApiKey() {
+  const input = $('apiKeyInput');
+  const key = input.value.trim();
+  if (!key) return toast('请先粘贴 API 密钥', 'error');
+  const btn = $('apiKeySaveBtn');
+  btn.disabled = true;
+  btn.textContent = '保存中...';
+  try {
+    const data = await api('/api/admin/api-key', { method: 'POST', body: JSON.stringify({ apiKey: key }) });
+    if (!data.ok) throw new Error(data.msg || '保存失败');
+    input.value = '';
+    if (apiKeyVisible) {
+      apiKeyVisible = false;
+      $('apiKeyInput').type = 'password';
+      $('apiKeyToggleBtn').textContent = '显示';
+    }
+    renderApiKeyInfo(data);
+    toast(data.msg || 'API 密钥已保存', 'success');
+    testApiKey();
+  } catch (e) {
+    toast(e.message, 'error');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '保存密钥';
+  }
+}
+
+async function clearApiKey() {
+  if (!confirm('确定清除服务端保存的 API 密钥吗？如果环境变量 API_KEY 也没配置，管理台将无法搜索和购买。')) return;
+  const btn = $('apiKeyClearBtn');
+  btn.disabled = true;
+  try {
+    const data = await api('/api/admin/api-key', { method: 'DELETE' });
+    if (!data.ok) throw new Error(data.msg || '清除失败');
+    renderApiKeyInfo(data);
+    toast(data.msg || '已清除保存的密钥', 'success');
+    loadAccount();
+  } catch (e) {
+    toast(e.message, 'error');
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function testApiKey() {
+  const btn = $('apiKeyTestBtn');
+  btn.disabled = true;
+  btn.textContent = '测试中...';
+  try {
+    const data = await api('/api/admin/account');
+    const badge = $('balanceBadge');
+    if (data.ok && data.balance !== null && data.balance !== undefined) {
+      badge.textContent = '余额 ' + fmtMoney(data.balance);
+      badge.className = 'badge green';
+      toast('连接成功，当前余额 ' + fmtMoney(data.balance), 'success');
+    } else {
+      badge.textContent = '余额 ' + ((data && data.msg) || '未获取');
+      badge.className = 'badge orange';
+      toast('连接失败：' + ((data && data.msg) || '未获取到余额，可点「API 诊断」查看原始返回'), 'error');
+    }
+  } catch (e) {
+    toast(e.message, 'error');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '测试连接';
+  }
+}
+
 /* ---------------- API 诊断 ---------------- */
 
 async function showDiagnostics() {
@@ -397,6 +502,16 @@ function init() {
   $('logoutBtn').addEventListener('click', showLogin);
   $('diagBtn').addEventListener('click', showDiagnostics);
   $('diagCloseBtn').addEventListener('click', () => { $('diagCard').style.display = 'none'; });
+
+  $('apiKeySaveBtn').addEventListener('click', saveApiKey);
+  $('apiKeyInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') saveApiKey(); });
+  $('apiKeyClearBtn').addEventListener('click', clearApiKey);
+  $('apiKeyTestBtn').addEventListener('click', testApiKey);
+  $('apiKeyToggleBtn').addEventListener('click', () => {
+    apiKeyVisible = !apiKeyVisible;
+    $('apiKeyInput').type = apiKeyVisible ? 'text' : 'password';
+    $('apiKeyToggleBtn').textContent = apiKeyVisible ? '隐藏' : '显示';
+  });
 
   $('projectSearchBtn').addEventListener('click', () => searchApps(1));
   $('projectSearch').addEventListener('keydown', (e) => { if (e.key === 'Enter') searchApps(1); });
